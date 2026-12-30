@@ -479,3 +479,125 @@ test('sala falsa no endereço seguinte não recebe tokens nem derruba a verdadei
   [beto, caio].forEach((x) => x.leave());
   host.leave({ closeRoom: true });
 });
+
+// ---------- segunda revisão ----------
+
+test('a sala que volta a um endereço anterior é achada por quem estava dormindo', async () => {
+  const { devs, ts, host, guests: [beto, caio] } = await table();
+  for (let i = 0; i < 60 && host.state.players[host.state.turn.idx].id !== 'p1'; i++) {
+    const st = host.state;
+    const cur = st.players[st.turn.idx].id;
+    [beto, caio].find((x) => x.me === cur).send(botAction([beto, caio].find((x) => x.me === cur).state, cur));
+    await until(() => host.state.seq > st.seq);
+    await tick(10);
+  }
+  ts[0].cut();
+  await until(() => beto.canTakeOver);
+  devs[1].use();
+  const novo = await beto.takeOver();
+  await until(() => caio.status === 'online' && caio.lobby.host === novo.me);
+  ts[2].cut(); // Caio dorme na época 1
+  let cedeu = false;
+  novo.on('moved', () => { cedeu = true; });
+  host.send(botAction(host.state, 'p1'));
+  ts[0].back();
+  await until(() => cedeu, 'Beto ceder para Ana, que está à frente');
+  ts[2].back();
+  await until(() => caio.status === 'online' && caio.lobby.host === 'p1', 'Caio achar a sala no endereço anterior');
+  assert.equal(caio.state.seq, host.state.seq);
+  caio.leave();
+  host.leave({ closeRoom: true });
+});
+
+test('reserva com cópia atrasada não leva a partida para trás: quem viu mais recusa e assume', async () => {
+  const { net, devs, ts, host, guests: [beto, caio] } = await table();
+  ts[1].cut();
+  net.closeOne(beto);
+  await tick(30);
+  const seq0 = beto.state.seq;
+  // Ana passa a vez de quem for até a partida andar para Ana e Caio.
+  for (let i = 0; i < 6 && host.state.seq < seq0 + 2; i++) {
+    const st = host.state;
+    const cur = st.players[st.turn.idx].id;
+    const s = [host, caio].find((x) => x.me === cur);
+    if (!s) break;
+    s.send(botAction(s.state, cur));
+    await until(() => host.state.seq > st.seq);
+  }
+  if (host.state.seq === seq0) { [beto, caio].forEach((x) => x.leave()); host.leave({ closeRoom: true }); return; } // a vez era de Beto
+  await until(() => caio.state.seq === host.state.seq);
+  const best = caio.state.seq;
+  ts[0].cut();
+  await tick(30);
+  ts[1].back();
+  await until(() => beto.canTakeOver, 'Beto recebe a oferta');
+  devs[1].use();
+  const atras = await beto.takeOver();
+  assert.equal(atras.state.seq, seq0);
+  let cedeu = false;
+  atras.on('moved', () => { cedeu = true; });
+  await until(() => caio.canTakeOver, 'Caio não entra na sala atrasada');
+  assert.equal(caio.state.seq, best);
+  devs[2].use();
+  const certa = await caio.takeOver();
+  assert.equal(certa.state.seq, best);
+  await until(() => cedeu, 'a sala atrasada ceder');
+  certa.leave({ closeRoom: true });
+  host.leave({ closeRoom: true });
+});
+
+test('com a oferta na tela a busca continua, mas com pausa, depois da janela de reconexão', async () => {
+  const net = memoryNetwork();
+  const [da, db] = [device(), device()];
+  const [ta, tb] = [net.transport(), net.transport()];
+  da.use();
+  const host = await createHost({ name: 'Ana', transport: ta, botDelay: 0, resume: false });
+  db.use();
+  const beto = await joinRoom(host.code, { name: 'Beto', transport: tb, ...FAST, reconnectWindowMs: 1500 });
+  da.use();
+  host.start();
+  await until(() => beto.state);
+  await tick(30);
+  ta.cut();
+  await until(() => beto.canTakeOver);
+  await tick(1600);
+  let calls = 0;
+  const real = tb.connect;
+  tb.connect = (id) => { calls += 1; return real(id); };
+  await tick(2500);
+  assert.ok(calls <= 8, `${calls} conexões em 2,5 s`);
+  beto.leave();
+  host.leave({ closeRoom: true });
+});
+
+test('sala falsa no endereço atual não faz ninguém perder o lugar', async () => {
+  const { net, ts, host, guests: [beto, caio] } = await table();
+  ts[0].cut();
+  net.listeners.set(`${PEER_PREFIX}${host.code}`, (c) => {
+    c.onMessage((m) => { if (m.t === 'who') c.send({ t: 'here', epoch: 0, seq: 5, gid: null, n: 'abc', h: null }); else if (m.t === 'hello') c.send({ t: 'welcome', playerId: 'p9', epoch: 0 }); });
+  });
+  await new Promise((r) => { beto.on('error', r); });
+  assert.equal(beto.me, 'p2');
+  assert.notEqual(beto.status, 'online');
+  net.listeners.delete(`${PEER_PREFIX}${host.code}`);
+  ts[0].back();
+  beto.reconnect();
+  await until(() => beto.status === 'online' && beto.lobby.host === 'p1', 'Beto de volta ao próprio lugar');
+  assert.equal(beto.me, 'p2');
+  [beto, caio].forEach((x) => x.leave());
+  host.leave({ closeRoom: true });
+});
+
+test('entrega da sala: o salvo deixa de valer na hora e não atropela uma sala criada em seguida', async () => {
+  const { net, devs, host, guests: [beto] } = await table(['Beto']);
+  net.mute(beto);
+  devs[0].use();
+  const done = host.leave();
+  assert.equal(savedHostGame(), null, 'a tela inicial não oferece a sala como dono durante a entrega');
+  assert.equal(lastRoom().code, host.code);
+  const outra = await createHost({ name: 'Ana', transport: net.transport(), resume: false });
+  await done;
+  assert.equal(savedHostGame().code, outra.code, 'a sala nova continua salva');
+  beto.leave();
+  outra.leave();
+});

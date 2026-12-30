@@ -24,6 +24,7 @@ const RECONNECT_WINDOW_MS = 5 * 60_000;
 // Dono da sala sumido no meio da partida: depois disto o 1º reserva pode assumir (o 2º espera o dobro).
 const TAKEOVER_MS = 30_000; // contados depois dos 15 s de silêncio que derrubam a conexão
 const CHECK_MOVED_MS = 20_000; // com alguém fora, o dono confere se existe outra sala desta partida (intervalo dobra até 2 min)
+const PASSING_MS = 8000; // sala sendo entregue: o salvo não vale como partida deste aparelho
 const HANDOVER_MS = 2500; // espera pela confirmação de quem recebe a sala
 const RESERVES = 2; // convidados que guardam uma cópia da partida
 // Limites do anfitrião contra convidados com defeito ou mal-intencionados.
@@ -89,30 +90,35 @@ export function randomCode() {
 const roomId = (code, epoch) => PEER_PREFIX + code + (epoch ? `-${epoch}` : '');
 const validEpoch = (n) => Number.isInteger(n) && n >= 0 && n < 1000;
 
-// Primeira promessa que der certo; as que derem certo depois são descartadas. Sem nenhuma, o erro
-// que mais explica ('sala não encontrada').
+// Primeira promessa que der certo; as que derem certo depois são descartadas. Sem nenhuma, vale uma
+// recusa definitiva ou, se não houve, o erro da primeira da lista (o endereço atual da sala).
 function firstOf(list, discard) {
   return new Promise((resolve, reject) => {
     let left = list.length;
     let done = false;
-    let err = null;
-    for (const p of list) {
+    const errs = [];
+    list.forEach((p, i) => {
       p.then((v) => {
         if (done) { discard(v); return; }
         done = true;
         resolve(v);
       }, (e) => {
         left -= 1;
-        if (!err || e.code === 'peer-unavailable') err = e;
-        if (!left && !done) reject(err);
+        errs[i] = e;
+        if (!left && !done) reject(errs.find((x) => x.fatal) || errs[0]);
       });
-    }
+    });
   });
 }
 
-// Endereços a procurar na tentativa n: o atual e, aos poucos, os das próximas trocas de dono.
-// O próximo par entra tentativa sim, tentativa não; os mais distantes se revezam nas outras.
-const lookAhead = (epoch, n) => (n === 0 ? [epoch] : [[1, 2], [3, 4], [1, 2], [5, 6], [1, 2], [7, 8]][(n - 1) % 6].map((k) => epoch + k));
+// Endereços vizinhos a procurar na busca n (além do atual): o próximo sempre, os das outras trocas de
+// dono em rodízio, e um dos anteriores (a sala volta atrás quando a partida de lá está mais adiantada).
+function nearby(epoch, n) {
+  if (n === 0) return [];
+  const out = [epoch + 1, epoch + 2 + ((n - 1) % 7)];
+  if (epoch > 0) out.push(epoch - 1 - ((n - 1) % epoch));
+  return out;
+}
 
 // ---------- prova de identidade ----------
 // O token de um lugar nunca viaja depois da primeira entrada: os dois lados provam que o conhecem.
@@ -181,7 +187,7 @@ function createEmitter() {
 
 // Salvo de versão antiga (sem v:2 ou com o sorteio de 32 bits), vencido ou estragado é descartado sem erro.
 function usableSave(s) {
-  return !!s && s.v === STATE_VERSION && !!s.code && Array.isArray(s.players)
+  return !!s && s.v === STATE_VERSION && !!s.code && !(Date.now() - (s.passing || 0) < PASSING_MS) && Array.isArray(s.players)
     && Date.now() - (s.savedAt || 0) < SAVE_MAX_AGE
     && (!s.full || (s.full.v === STATE_VERSION && validMap(s.full.mapId) && validRng(s.full.rng)));
 }
@@ -746,7 +752,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
 
   function broadcastState(events = []) {
     const full = runner.full;
-    for (const c of conns) if (c.pid) c.conn.send(packState(redactFor(full, c.pid), events, runner.left));
+    for (const c of conns) if (c.pid) c.conn.send({ ...packState(redactFor(full, c.pid), events, runner.left), gid });
     session.state = withDeadline(redactFor(full, me), runner.left);
     ev.emit('state', session.state, compactEvents(events));
     save();
@@ -787,8 +793,8 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     if (checking || closing || !playing()) return;
     checking = true;
     const { token } = players.find((x) => x.id === me);
-    const at = [epoch - 1, ...lookAhead(epoch, 1 + checks)];
     checks += 1;
+    const at = nearby(epoch, checks);
     const found = (await Promise.all(at.map((k) => probe(t, code, k, me, token)))).filter(Boolean)
       .filter((g) => (g.gid === gid ? g.seq > seqNow() || (g.seq === seqNow() && g.epoch > epoch) : g.epoch > epoch))
       .sort((a, b) => b.seq - a.seq || b.epoch - a.epoch);
@@ -814,8 +820,12 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       for (const c of list) c.conn.close();
       if (listener) listener.close();
     }, 300);
-    store.remove(STORE_HOST);
+    dropSave();
   }
+
+  // Só mexe no salvo se ainda for o desta sala: a pessoa pode já ter criado outra.
+  const mySave = () => { const x = store.get(STORE_HOST); return x && x.code === code ? x : null; };
+  function dropSave() { if (mySave()) store.remove(STORE_HOST); }
 
   // O lugar deste aparelho passa a ser o de um convidado, com o mesmo token.
   function keepSeat(at) {
@@ -833,8 +843,10 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     const pack = { ...packBackup(snapshot(), 0), t: 'inherit' };
     const heirs = heirsNow();
     halt();
-    p.online = true; // se ninguém confirmar, a partida salva volta com o dono no lugar
-    p.offlineSince = null;
+    // O lugar de convidado já fica guardado; a partida salva só é apagada com a confirmação.
+    keepSeat(epoch + 1);
+    const kept = mySave();
+    if (kept) store.set(STORE_HOST, { ...kept, passing: Date.now() });
     let heir = null;
     for (const c of heirs) {
       const ok = new Promise((resolve) => {
@@ -845,10 +857,9 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       c.conn.send(pack);
       if (await ok) { heir = c; break; }
     }
-    if (heir) keepSeat(epoch + 1);
-    const resume = heir ? null : store.get(STORE_HOST);
+    const back = heir ? null : mySave();
     shutDown((c) => (heir && c !== heir ? { t: 'moved', epoch: epoch + 1 } : null));
-    if (resume) store.set(STORE_HOST, resume);
+    if (back) store.set(STORE_HOST, { ...back, passing: 0 });
   }
 
   function stepDown(newEpoch) {
@@ -884,6 +895,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       if (p && !p.isBot && ![...conns].some((c) => c.pid === p.id)) {
         p.online = false;
         p.offlineSince = Date.now();
+        checks = 0;
         broadcastLobby();
       }
     });
@@ -984,7 +996,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     entry.conn.send({ t: 'welcome', playerId: p.id, epoch });
     if (chat.length) entry.conn.send({ t: 'chat', items: chat.slice(-20), old: true });
     broadcastLobby();
-    if (runner) entry.conn.send(packState(redactFor(runner.full, p.id), [], runner.left));
+    if (runner) entry.conn.send({ ...packState(redactFor(runner.full, p.id), [], runner.left), gid });
   }
 
   function onAct(entry, action) {
@@ -1025,7 +1037,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     const away = awayAt == null ? 0 : Date.now() - awayAt;
     awayAt = null;
     if (!closing && listener && listener.wake && (away > 2000 || (e && (e.type === 'online' || e.persisted)))) listener.wake();
-    if (away > TAKEOVER_MS / 2) { checks = 0; checkMoved(); }
+    if (away > TAKEOVER_MS / 2 || (e && e.type === 'online')) { checks = 0; checkMoved(); }
   };
   const presence = [[globalThis.document, 'visibilitychange'], [globalThis, 'pageshow'], [globalThis, 'online']]
     .filter(([o]) => o && typeof o.addEventListener === 'function');
@@ -1156,15 +1168,18 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     }),
     // Com a partida em andamento e alguém conectado, a sala passa para essa pessoa e o lugar de
     // quem saiu fica guardado. Sem ninguém (ou com closeRoom), a sala fecha para todos.
+    // Devolve uma promessa que termina quando a entrega acaba.
     leave({ closeRoom = false } = {}) {
-      if (closing) return;
-      if (!closeRoom && playing() && reserves().length) handOver();
+      if (closing) return Promise.resolve();
+      let done = Promise.resolve();
+      if (!closeRoom && playing() && reserves().length) done = handOver();
       else {
         shutDown(() => ({ t: 'kick', reason: 'closed', msg: 'O anfitrião fechou a sala.' }));
         // Assumiu e ninguém apareceu: a sala de antes pode ter voltado; o lugar nela continua guardado.
         if (!company) keepSeat(epoch - 1);
       }
       setStatus('offline');
+      return done;
     },
   };
 
@@ -1181,7 +1196,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
 
 // ---------- convidado ----------
 
-export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = RECONNECT_WINDOW_MS, waitMs = 0, onWaiting = () => {}, cancelled = () => false, takeoverMs = TAKEOVER_MS, probeMs = 5000, hostOptions = {} } = {}) {
+export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = RECONNECT_WINDOW_MS, waitMs = 0, onWaiting = () => {}, cancelled = () => false, takeoverMs = TAKEOVER_MS, probeMs = 12_000, hostOptions = {} } = {}) {
   const code = normalizeCode(rawCode);
   if (!code) throw new Error('Código inválido. São 5 letras.');
   const t = transport || createRoomTransport();
@@ -1216,7 +1231,9 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   let lostAt = null; // desde quando o dono da sala não responde (com este aparelho acordado)
   let misses = 0; // buscas completas, desde então, em que a sala não estava lá
   let inherited = false; // o dono entregou a sala a este aparelho
+  let asking = false; // conferindo, antes de assumir, se a sala voltou
   let taking = false; // assumindo a sala agora
+  let gid = null; // identidade da partida vista
   const messages = [];
 
   const inRunningGame = () => !!(session.state && session.state.turn && session.state.turn.phase !== 'over');
@@ -1290,7 +1307,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   const backupFresh = () => !!backup && inRunningGame() && backup.data.full.seq === session.state.seq;
 
   function updateTakeover() {
-    const can = !left && !kicked && !taking && !conn && lostAt != null && backupFresh()
+    const can = !left && !kicked && !taking && !asking && !conn && lostAt != null && backupFresh()
       && (inherited || (misses >= 2 && Date.now() - lostAt >= takeoverMs * (backup.rank + 1)));
     if (can === session.canTakeOver) return;
     session.canTakeOver = can;
@@ -1299,25 +1316,32 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
 
   // Vira o dono da sala, no endereço seguinte. Devolve a sessão de anfitrião; esta aqui termina.
   async function takeOver() {
-    if (taking || left || !backupFresh() || conn) throw new Error('Não dá para assumir a sala agora.');
-    taking = true;
-    updateTakeover();
-    const { data } = backup;
+    if (taking || asking || left || !backupFresh() || conn) throw new Error('Não dá para assumir a sala agora.');
     let host;
     try {
-      // Última conferência: se a sala respondeu, é só voltar para ela.
+      let at = epoch + 1;
+      // Última conferência, com a busca normal ainda correndo: se a sala respondeu, é só voltar para ela.
       if (!inherited && seat) {
-        const alive = await Promise.all([epoch, epoch + 1].map((k) => probe(t, code, k, seat, token, probeMs)));
+        asking = true;
+        updateTakeover();
+        const around = [epoch, ...nearby(epoch, 1)];
+        const found = await Promise.all(around.map((k) => probe(t, code, k, seat, token, probeMs)));
+        asking = false;
         if (left) throw new Error('Você saiu da sala.');
-        if (alive.some(Boolean)) throw new Error('A sala voltou. Reconectando…');
+        if (conn || found.some((g) => g && !behind(g))) throw new Error('A sala voltou. Reconectando…');
+        while (found[around.indexOf(at)]) at += 1; // endereço ocupado por uma cópia atrasada desta partida
       }
-      host = await createHost({ ...hostOptions, transport: t, resume: false, takeover: { ...structuredClone(data), code, epoch: epoch + 1, me: session.me } });
+      if (!backupFresh()) throw new Error('Não dá para assumir a sala agora.');
+      taking = true;
+      updateTakeover();
+      host = await createHost({ ...hostOptions, transport: t, resume: false, takeover: { ...structuredClone(backup.data), code, epoch: at, me: session.me } });
     } catch (e) {
+      asking = false;
       taking = false;
       inherited = false;
       misses = 0;
-      lostAt = Date.now(); // dá tempo de achar quem assumiu antes de oferecer de novo
-      if (!left) reconnectLoop();
+      if (lostAt != null) lostAt = Date.now(); // dá tempo de achar quem assumiu antes de oferecer de novo
+      if (!left && !conn) reconnectLoop();
       throw e;
     }
     if (left) { host.leave({ closeRoom: true }); throw new Error('Você saiu da sala.'); }
@@ -1332,23 +1356,34 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   }
 
   // Conecta e faz o "hello"; resolve quando chega o welcome.
+  // Sala que não serve para voltar: cópia atrasada desta partida ou, em endereço antigo, outra partida.
+  function behind(g) {
+    if (!session.state || !gid) return false;
+    if (g.gid !== gid) return g.epoch < epoch;
+    return g.epoch < epoch ? g.seq <= session.state.seq : g.seq < session.state.seq;
+  }
+
   // Bate num endereço. Com lugar guardado, só se apresenta a uma sala que prove conhecer o token.
   async function knock(k) {
     const c = await t.connect(roomId(code, k));
     if (!seat || !canProve()) return { c, hello: { t: 'hello', name: myName, token } };
     const g = await greet(c, seat, token);
-    if (g && g.proven) return { c, hello: { t: 'hello', name: myName, sig: g.sig } };
-    if (g && k === epoch) { // a sala é esta, mas o lugar não é mais meu: entra como gente nova, se couber
+    if (g && g.proven && !behind(g)) return { c, checked: true, hello: { t: 'hello', name: myName, sig: g.sig } };
+    if (g && !g.proven && k === epoch && inRunningGame()) {
+      c.close();
+      throw Object.assign(new Error('Seu lugar nesta sala não está mais disponível.'), { fatal: true });
+    }
+    if (g && !g.proven && k === epoch) { // a sala é esta, mas o lugar não é mais meu: entra como gente nova, se couber
       const fresh = randomToken();
       return { c, fresh, hello: { t: 'hello', name: myName, token: fresh } };
     }
     c.close();
-    throw new Error('A sala não respondeu.');
+    throw Object.assign(new Error(g ? 'Sala não encontrada. Confira o código.' : 'A sala não respondeu.'), g ? { code: 'peer-unavailable' } : {});
   }
 
   // `n`: número da tentativa; a partir da segunda procura também nos endereços das trocas de dono.
   async function connectOnce(n = 0) {
-    const { c, hello, fresh } = await firstOf([...new Set([epoch, ...lookAhead(epoch, n)])].map(knock), (x) => x.c.close());
+    const { c, hello, fresh, checked } = await firstOf([epoch, ...nearby(epoch, n)].map(knock), (x) => x.c.close());
     if (cancelled()) { c.close(); throw new Error('Entrada cancelada.'); } // nem se apresenta: não mexe no lugar guardado
     return new Promise((resolve, reject) => {
       let welcomed = false;
@@ -1366,7 +1401,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
             reject(new Error('Você saiu da sala.'));
             return;
           }
-          if (validEpoch(msg.epoch) && msg.epoch < epoch) { // dono antigo, que ainda não sabe que a sala mudou
+          if (!checked && validEpoch(msg.epoch) && msg.epoch < epoch) { // dono antigo, que ainda não sabe que a sala mudou
             reject(new Error('A sala mudou de dono.'));
             c.close();
             return;
@@ -1438,6 +1473,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
         ev.emit('error', 'O anfitrião usa outra versão do jogo. Recarregue a página.');
         return;
       }
+      if (typeof msg.gid === 'string') gid = msg.gid;
       session.state = withDeadline(msg.state, msg.left);
       // Fim da partida: o lugar não precisa mais ser guardado. Nova partida: volta a guardar.
       if (msg.state && msg.state.turn && msg.state.turn.phase === 'over') forget();
@@ -1483,7 +1519,8 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
         if (e.code === 'peer-unavailable') misses += 1;
         if (e.fatal) { backup = null; lostAt = null; updateTakeover(); } // recusado: a sala está no ar
         if (e.fatal) { ev.emit('error', e.message); break; }
-        await sleep(Math.min(wait, Math.max(0, reconnectWindowMs - (Date.now() - started))));
+        const rest = reconnectWindowMs - (Date.now() - started);
+        await sleep(rest > 0 ? Math.min(wait, rest) : wait); // passada a janela, só segue se houver a oferta
         wait = Math.min(wait * 2, 8000);
       }
     }

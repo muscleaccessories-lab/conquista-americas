@@ -161,6 +161,12 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     });
   }
 
+  // Redesenha sem perder o que a pessoa está digitando.
+  function refreshHome() {
+    if (document.activeElement && document.activeElement.id === 'home-name') return;
+    showHome();
+  }
+
   const JOIN_WAIT_MS = 75_000;
   let attempt = 0; // editar o código, voltar ou abrir outro convite cancela a espera pela sala
 
@@ -229,7 +235,10 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     }
   }
 
-  async function resumeRoom(r) {
+  async function resumeRoom(card) {
+    // O cartão pode ter sido desenhado antes de a sala terminar de mudar de mãos.
+    const now = readResume();
+    const r = now && now.code === card.code ? now : { ...card, isHost: card.isHost && !net.savedHostGame };
     showMessage({ title: `Voltando para a sala ${r.code}`, text: 'Conectando…' });
     try {
       // createHost({ resume: true }) reabre a sala salva com o mesmo código e partida.
@@ -334,13 +343,15 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
   async function takeOver(s, done) {
     ui.closeSheet();
     if (game) game.setTakeover(null);
-    ui.toast('Conferindo a sala…', 'info', 4000);
+    ui.toast('Conferindo se a sala voltou…', 'info', 13000);
     try {
       const host = await s.takeOver();
       if (session !== s) { host.leave(); return; }
+      ui.clearToasts();
       swapSession(host, s.__name || name);
       ui.toast(done, 'event', 6000);
     } catch (e) {
+      if (session === s) ui.clearToasts();
       if (session === s) ui.toast(errMsg(e, 'Não foi possível assumir a sala agora.'), 'error', 4200);
     }
   }
@@ -418,7 +429,13 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     gen += 1;
     ui.closeSheet();
     const heir = !!s && !!s.isHost && !!s.heir; // a sala passa para outra pessoa: volta-se a ela como convidado
-    if (s) { try { s.leave(); } catch { /* ignora */ } }
+    if (s) {
+      try {
+        // A entrega da sala leva um instante; se ninguém a recebeu, o cartão da tela inicial muda.
+        const done = s.leave();
+        if (heir && done && done.then) done.then(() => { if (screen === 'home' && !ui.sheetIsOpen()) refreshHome(); });
+      } catch { /* ignora */ }
+    }
     if (kind === 'online') {
       if (keepRoom) rememberRoomFor(s, !!s.isHost && !heir);
       else store.set(K_LAST, null);
@@ -1306,8 +1323,13 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     if (!before) return;
     const was = curPlayer(before);
     // Aparelho dormiu do meio da vez até a vez seguinte: compara com o último estado visto.
-    if (was && !was.isBot && was.id !== curPlayer(st).id) leftAt[was.id] = st;
-    else if (was && !was.isBot && st.turn.round > before.turn.round) leftAt[was.id] = before;
+    if (was && !was.isBot && (was.id !== curPlayer(st).id || st.turn.round > before.turn.round)) {
+      const n = st.players.length;
+      let next = before.turn.idx;
+      for (let k = 0; k < n; k++) { next = (next + 1) % n; if (st.players[next].alive !== false) break; }
+      const justPassed = st.turn.idx === next && st.turn.round - before.turn.round <= (next <= before.turn.idx ? 1 : 0);
+      leftAt[was.id] = justPassed && was.id !== curPlayer(st).id ? st : before;
+    }
     if (game && game.recapVisible && !(canAct(st) && st.turn.phase === 'reinforce')) game.hideRecap();
   }
 
