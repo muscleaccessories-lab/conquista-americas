@@ -684,3 +684,36 @@ test('assumir que falha depois da janela de reconexão não desiste da sala', as
   beto.leave();
   host.leave({ closeRoom: true });
 });
+
+test('truques: só o dono da sala usa, nada disso vai pela rede e quem assume não os herda', async () => {
+  const { net, ts, host, guests: [beto, caio] } = await table();
+  assert.equal(beto.trick, undefined);
+  assert.equal(beto.tricks, undefined);
+  const before = net.sent.length;
+  assert.equal(host.trick({ kind: 'luck', on: true }), true);
+  assert.equal(host.trick({ kind: 'bad', target: beto.me, on: true }), true);
+  assert.equal(host.trick({ kind: 'half', target: caio.me, on: true }), true);
+  assert.equal(host.tricks.others.find((p) => p.id === beto.me).bad, true);
+  host.trick({ kind: 'joker' }); // este aparece: a mão do dono cresce para todos
+  await until(() => beto.state.players.find((p) => p.id === host.me).cards.length === 1);
+  const errs = [];
+  beto.on('error', (m) => errs.push(m));
+  beto.send({ type: 'trick', kind: 'gift' });
+  await until(() => errs.length);
+  for (let i = 0; i < 4; i++) { // o jogo segue normalmente
+    const st = host.state;
+    const cur = st.players[st.turn.idx].id;
+    const s = [host, beto, caio].find((x) => x.me === cur);
+    s.send(botAction(s.state, cur));
+    await tick(15);
+  }
+  const sent = JSON.stringify(net.sent.slice(before).filter((m) => m.t !== 'act'));
+  assert.ok(!/"(tricks|luck|half|gift)"/.test(sent), 'nada dos truques sai do aparelho do dono');
+  ts[0].cut();
+  await until(() => beto.canTakeOver || caio.canTakeOver, 'oferta de assumir');
+  const s2 = await (beto.canTakeOver ? beto : caio).takeOver();
+  assert.equal(s2.tricks.luck, false);
+  assert.ok(s2.tricks.others.every((p) => !p.bad && !p.half));
+  s2.leave({ closeRoom: true });
+  beto.leave(); caio.leave();
+});

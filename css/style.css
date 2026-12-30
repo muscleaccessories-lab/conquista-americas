@@ -895,6 +895,13 @@ h1, h2, h3, p { margin: 0; }
 .talk-form { display: flex; gap: 8px; flex: none; }
 .talk-input { flex: 1; min-width: 0; font-size: 16px; }
 
+/* Truques do dono da sala */
+.sheet-tricks .setting .list-text { padding: 4px 0; }
+.trick-who { display: flex; flex-wrap: wrap; gap: 8px; }
+.trick-player { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; max-width: 100%; padding: 0 14px 0 12px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--surface); color: var(--ink); font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; }
+.trick-player > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trick-player[aria-checked='true'] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-press); }
+
 /* Resumo da espera */
 .recap {
   position: absolute;

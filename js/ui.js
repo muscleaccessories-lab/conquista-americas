@@ -407,11 +407,21 @@ export function sheetIsOpen(cls) {
   return !!openSheetRef && (!cls || openSheetRef.panel.classList.contains(cls));
 }
 
+// Chama fn depois de n toques seguidos no mesmo lugar.
+function tapsInARow(n, fn) {
+  let times = [];
+  return () => {
+    const now = performance.now();
+    times = [...times.filter((x) => now - x < 2500), now];
+    if (times.length >= n) { times = []; fn(); }
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* Tela: Início                                                        */
 /* ------------------------------------------------------------------ */
 
-export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin, onLocal, onBots, onResume, onDismissResume, onRules, theme, onTheme }) {
+export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin, onLocal, onBots, onResume, onDismissResume, onRules, theme, onTheme, onSecret }) {
   const nameInput = h('input', {
     id: 'home-name', class: 'input', type: 'text', maxlength: '16', autocomplete: 'nickname',
     autocapitalize: 'words', spellcheck: 'false', placeholder: 'Como quer ser chamado', value: name || '',
@@ -439,7 +449,7 @@ export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin,
   root.replaceChildren(screen('screen-home',
     h('div', { class: 'home-wrap' },
       h('div', { class: 'home-brand' },
-        brandMark(),
+        onSecret ? h('span', { id: 'home-mark', onClick: tapsInARow(5, onSecret) }, brandMark()) : brandMark(),
         h('h1', { class: 'home-title' }, 'Conquista das Américas'),
         h('p', { class: 'home-lede' }, 'Estratégia por turnos, com exércitos, dados e objetivos secretos. Jogue com amigos pelo celular ou PC, cada um no seu aparelho.')),
       resume ? h('div', { class: 'resume', id: 'resume-card' },
@@ -1248,7 +1258,8 @@ function calcText(c) {
   const main = `${c.count} ${c.count === 1 ? 'território' : 'territórios'} ÷ 2 = ${half}`;
   return [half < c.base ? `${main}, vale o mínimo de ${c.base}` : c.count % 2 ? `${main} (arredondado)` : main,
     ...c.regions.map((r) => `${r.name} +${r.bonus}`),
-    ...(c.trade ? [`cartas +${c.trade}`] : [])].join(' · ');
+    ...(c.trade ? [`cartas +${c.trade}`] : []),
+    ...(c.trick ? [c.trick > 0 ? `sorte +${c.trick}` : `azar −${-c.trick}`] : [])].join(' · ');
 }
 const calcLine = (c) => h('p', { class: 'calc', id: 'reinf-calc' }, `Neste turno: ${calcText(c)}`);
 
@@ -1385,6 +1396,85 @@ export function chatToast({ name, color, text, react }) {
 function themeSetting(theme, onTheme) {
   return h('div', { class: 'setting', id: 'set-theme' }, h('span', { class: 'list-icon' }, icon('moon')), h('span', { class: 'list-title' }, 'Tema'),
     segmented('Tema', [{ value: 'auto', label: 'Auto' }, { value: 'light', label: 'Claro' }, { value: 'dark', label: 'Escuro' }], theme, onTheme));
+}
+
+function switchButton(label, on, onChange, id) {
+  const b = h('button', { type: 'button', role: 'switch', class: 'switch', id, 'aria-checked': String(!!on), 'aria-label': label, onClick: () => {
+    const v = b.getAttribute('aria-checked') !== 'true';
+    if (onChange(v) !== false) b.setAttribute('aria-checked', String(v));
+  } }, h('i'));
+  return b;
+}
+
+// Código que libera os truques neste aparelho. onTry devolve uma promessa com true ou false.
+export function codeSheet({ open, onTry, onLock }) {
+  if (open) {
+    return {
+      title: 'Truques liberados',
+      content: h('p', { class: 'muted' }, 'Quando você for o dono da sala, eles aparecem no menu da partida (os três pontinhos).'),
+      footer: button('Esconder os truques deste aparelho', onLock, { variant: 'secondary', cls: 'btn-lg btn-block', attrs: { id: 'btn-lock' } }),
+      cls: 'sheet-code',
+    };
+  }
+  const hint = h('p', { class: 'field-hint', id: 'secret-hint', 'aria-live': 'polite' });
+  const input = h('input', { id: 'secret-code', class: 'input', type: 'text', maxlength: '40', autocomplete: 'off', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', 'aria-label': 'Código', 'aria-describedby': 'secret-hint' });
+  const go = button('Abrir', null, { variant: 'primary', cls: 'btn-lg btn-block', attrs: { id: 'btn-secret', type: 'submit' } });
+  return {
+    title: 'Código',
+    content: h('form', { class: 'stack', onSubmit: async (e) => {
+      e.preventDefault();
+      if (go.disabled || !input.value.trim()) return;
+      go.disabled = true;
+      hint.textContent = '';
+      const ok = await onTry(input.value);
+      go.disabled = false;
+      if (!ok) { hint.textContent = 'Código errado.'; hint.classList.add('is-error'); input.select(); }
+    } }, input, hint, go),
+    cls: 'sheet-code',
+  };
+}
+
+// Truques do dono da sala. read() devolve a situação atual; onTrick(cmd) aplica e devolve false se não deu.
+export function tricksSheet({ read, onTrick, gift }) {
+  let picked = null;
+  let drawn = '';
+  const box = h('div', { class: 'stack' });
+  const line = (title, desc, control) => h('div', { class: 'setting' },
+    h('span', { class: 'list-text' }, h('span', { class: 'list-title' }, title), desc ? h('span', { class: 'list-desc' }, desc) : null), control);
+  const run = (cmd) => {
+    const ok = onTrick(cmd) !== false;
+    if (ok) draw();
+    return ok;
+  };
+  const once = (label, cmd, id, disabled) => button(label, () => run(cmd), { variant: 'secondary', cls: 'btn-sm', attrs: { id, disabled } });
+  function draw() {
+    const t = read();
+    if (!t) { closeSheet(); return; }
+    drawn = JSON.stringify(t);
+    const focus = box.contains(document.activeElement) ? document.activeElement.id : null;
+    const p = t.others.find((x) => x.id === picked) || t.others[0];
+    picked = p ? p.id : null;
+    box.replaceChildren(
+      h('h3', { class: 'section-title' }, 'Para você'),
+      h('div', { class: 'list' },
+        line(`Mais ${gift} exércitos`, t.gift ? `Guardados para a sua próxima vez: ${t.gift}` : 'Entram no seu reforço', once('Pegar', { kind: 'gift' }, 'trick-gift')),
+        line('Ganhar um coringa', 'Vai para as suas cartas', once('Pegar', { kind: 'joker' }, 'trick-joker')),
+        line('Dados com sorte', 'Cada rolagem sua fica com a melhor de duas', switchButton('Dados com sorte', t.luck, (on) => run({ kind: 'luck', on }), 'trick-luck'))),
+      h('h3', { class: 'section-title' }, 'Nos outros'),
+      h('div', { class: 'trick-who', role: 'radiogroup', 'aria-label': 'Jogador' }, t.others.map((x) => h('button', {
+        type: 'button', role: 'radio', class: 'trick-player', id: `trick-to-${x.id}`, 'aria-checked': String(x.id === picked), onClick: () => { picked = x.id; draw(); },
+      }, dot(x.color, 'dot'), h('span', null, x.name)))),
+      p ? h('div', { class: 'list' },
+        line('Dados com azar', 'Cada rolagem fica com a pior de duas', switchButton('Dados com azar', p.bad, (on) => run({ kind: 'bad', target: p.id, on }), 'trick-bad')),
+        line('Metade do reforço', 'Só na próxima vez', switchButton('Metade do reforço', p.half, (on) => run({ kind: 'half', target: p.id, on }), 'trick-half')),
+        line('Perder uma carta', p.cards ? `Tem ${p.cards} ${p.cards === 1 ? 'carta' : 'cartas'}` : 'Ainda não tem cartas', once('Tirar', { kind: 'card', target: p.id }, 'trick-card', !p.cards))) : null,
+      h('p', { class: 'muted small' }, 'Ninguém recebe aviso, mas dá para notar: exércitos e número de cartas aparecem para todos, e o reforço cortado sai na conta da pessoa como “azar”. Sorte e azar valem até o fim da partida.'));
+    if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
+  }
+  draw();
+  // Só redesenha se algo mudou: refazer um botão sob o dedo faz o toque se perder.
+  const sync = () => { if (JSON.stringify(read()) !== drawn) draw(); };
+  return { title: 'Truques', content: box, cls: 'sheet-tricks', sync };
 }
 
 export function menuSheet({ items, sound, fast, onSound, onFast, theme, onTheme }) {

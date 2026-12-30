@@ -346,6 +346,8 @@ export function redactFor(state, playerId) {
   s.rng = 0;
   s.deck = [];
   s.discard = [];
+  delete s.tricks; // nem o dono: ele lê por session.tricks
+  if (currentPlayer(s).id !== playerId) delete s.turn.trick;
   if (s.turn.phase === 'over') return s;
   for (const p of s.players) {
     if (p.id === playerId) continue;
@@ -549,10 +551,14 @@ function drawCard(state) {
   return state.deck.pop() || null; // todas na mão dos jogadores: não há o que comprar
 }
 
-function rollDice(state, n) {
-  const out = [];
-  for (let i = 0; i < n; i++) out.push(1 + randInt(state, 6));
-  return out.sort((x, y) => y - x);
+// luck: 1 fica com a melhor de duas mãos, -1 com a pior (ver applyTrick), 0 é a rolagem normal.
+function rollDice(state, n, luck = 0) {
+  const hand = () => Array.from({ length: n }, () => 1 + randInt(state, 6)).sort((x, y) => y - x);
+  const one = hand();
+  if (!luck) return one;
+  const two = hand();
+  const sum = (h) => h.reduce((s, x) => s + x, 0);
+  return (sum(two) - sum(one)) * luck > 0 ? two : one;
 }
 
 function doAttack(state, pid, a) {
@@ -573,9 +579,10 @@ function doAttack(state, pid, a) {
   const defender = state.owner[to];
   let lostA = 0;
   let lostD = 0;
+  const luck = (state.tricks && state.tricks.luck) || {};
   for (;;) {
-    const ra = rollDice(state, dice);
-    const rd = rollDice(state, Math.min(MAX_DICE, state.armies[to]));
+    const ra = rollDice(state, dice, luck[pid]);
+    const rd = rollDice(state, Math.min(MAX_DICE, state.armies[to]), luck[defender]);
     const pairs = Math.min(ra.length, rd.length);
     let lossA = 0;
     for (let i = 0; i < pairs; i++) if (ra[i] <= rd[i]) lossA++; // empate: vence a defesa
@@ -757,9 +764,85 @@ function startTurn(state) {
     lastRoll: null,
     traded: 0,
   });
+  delete state.turn.trick;
+  if (state.tricks) startTricks(state, p.id);
   countToPlace(state);
   log(state, `Vez de ${p.name} (rodada ${state.turn.round}).`);
   Object.assign(state.log[state.log.length - 1], { turn: p.id, round: state.turn.round });
+}
+
+// ---------- Truques (brincadeira do dono da sala) ----------
+// Só o anfitrião e o modo local chamam isto; nenhuma ação de convidado chega aqui.
+// state.tricks: { owner, luck: { jogador: 1|-1 }, half: { jogador: true }, gift }. Vale até o fim da partida.
+// turn.trick: diferença no reforço deste turno, só para a conta de quem joga bater.
+
+export const TRICK_GIFT = 5;
+const TRICK_HAND = 8; // cartas demais travariam a pessoa em trocas
+
+function startTricks(state, pid) {
+  const { half, owner } = state.tricks;
+  const { turn } = state;
+  let diff = 0;
+  if (half[pid]) {
+    delete half[pid];
+    diff -= Math.floor(turn.free / 2);
+  }
+  if (pid === owner && state.tricks.gift) {
+    diff += state.tricks.gift;
+    state.tricks.gift = 0;
+  }
+  turn.free += diff;
+  if (diff) turn.trick = diff;
+}
+
+// Devolve { state, visible }: visible diz se algo mudou no que os outros recebem.
+export function applyTrick(input, ownerId, cmd) {
+  if (!input || !input.turn || input.turn.phase === 'over') fail('Não há partida em andamento.');
+  const { kind, target, on } = isPlainObject(cmd) ? cmd : {};
+  const state = structuredClone(input);
+  const me = findPlayer(state, ownerId);
+  if (!me || !me.alive) fail('Você já saiu desta partida.');
+  if (!state.tricks || state.tricks.owner !== ownerId) state.tricks = { owner: ownerId, luck: {}, half: {}, gift: 0 };
+  const t = state.tricks;
+  const flag = (list, id, value) => { if (on) list[id] = value; else delete list[id]; };
+  const quiet = () => ({ state, visible: false });
+  const shown = () => { state.seq += 1; return { state, visible: true }; };
+
+  if (kind === 'luck') { flag(t.luck, ownerId, 1); return quiet(); }
+  if (kind === 'gift') {
+    if (currentPlayer(state).id !== ownerId || state.turn.phase !== 'reinforce') { t.gift += TRICK_GIFT; return quiet(); }
+    state.turn.free += TRICK_GIFT;
+    state.turn.trick = (state.turn.trick || 0) + TRICK_GIFT;
+    countToPlace(state);
+    return shown();
+  }
+  if (kind === 'joker') {
+    if (me.cards.length >= TRICK_HAND) fail('Sua mão já está cheia. Troque cartas antes.');
+    me.cards.push({ terr: null, sym: JOKER });
+    return shown();
+  }
+
+  const p = target === ownerId ? null : findPlayer(state, target);
+  if (!p || !p.alive) fail('Escolha um jogador que ainda esteja na partida.');
+  if (kind === 'bad') { flag(t.luck, p.id, -1); return quiet(); }
+  if (kind === 'half') { flag(t.half, p.id, true); return quiet(); }
+  if (kind === 'card') {
+    if (!p.cards.length) fail(`${p.name} não tem cartas.`);
+    state.discard.push(p.cards.pop()); // a última: as outras não mudam de lugar na mão
+    return shown();
+  }
+  return fail('Truque desconhecido.');
+}
+
+// O que o dono vê na folha de truques.
+export function tricksOf(state, ownerId) {
+  const t = state.tricks && state.tricks.owner === ownerId ? state.tricks : { luck: {}, half: {}, gift: 0 };
+  return {
+    luck: t.luck[ownerId] === 1,
+    gift: t.gift,
+    others: state.players.filter((p) => p.id !== ownerId && p.alive)
+      .map((p) => ({ id: p.id, name: p.name, color: p.color, cards: p.cards.length, bad: t.luck[p.id] === -1, half: !!t.half[p.id] })),
+  };
 }
 
 // ---------- Vitória ----------

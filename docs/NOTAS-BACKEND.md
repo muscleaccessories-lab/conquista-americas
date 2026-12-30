@@ -57,3 +57,8 @@ Decisões tomadas onde a SPEC era omissa ou ambígua:
 - **Conversa:** `session.chat(texto)` e `session.react(emoji)`; o anfitrião valida (140 caracteres, reações de `REACTIONS`, 5 a cada 8 s), dá o id e reenvia `chat` { items }. Fica só na memória, últimas 40.
 - **Resumo da espera:** `js/recap.js` compara o estado do fim da sua vez com o do começo da próxima. O histórico agrupa por vez (`log` com `turn`/`round`) e cada batalha é uma linha com as perdas.
 - **Testes:** `tests/net-takeover.test.mjs`, `tests/recap.test.mjs`, `node tests/ui-sala.cjs` (telas) e `node tests/net-real-dono.cjs direto|reserva [url]` (internet de verdade, três aparelhos).
+
+## Truques do dono da sala (30/dez)
+- Brincadeira pedida para o dono da sala. Cinco toques no símbolo da tela inicial pedem o código; o repositório só tem o resumo dele (`js/truques.js`). Liberado, "Truques" aparece no menu da partida de quem é dono da sala ou joga sozinho com o computador.
+- `applyTrick` (engine.js) só é chamado pelo anfitrião e pelo modo local: não é uma ação, então convidado nenhum consegue mandar. `state.tricks` nunca sai do aparelho: `redactFor` e `packBackup` o retiram, e quem assume a sala começa sem truques. `turn.trick` vai só para o jogador da vez, para a conta do reforço dele bater.
+- Testes: `tests/truques.test.mjs`, `tests/net-takeover.test.mjs` e `node tests/ui-truques.cjs` (com `CODIGO="..."` testa também o código certo).

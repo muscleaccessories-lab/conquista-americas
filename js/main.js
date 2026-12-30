@@ -14,12 +14,14 @@ import { createFx, confetti, reducedMotion } from './fx.js';
 import { createSound } from './sound.js';
 import { recap, logByTurn } from './recap.js';
 import { themePref, setTheme } from './theme.js';
+import { checkCode } from './truques.js';
 
 const K_NAME = 'conquista.nome';
 const K_LAST = 'conquista.ultimaSala';
 const K_SOUND = 'conquista.som';
 const K_FAST = 'conquista.rapida';
 const K_MAP = 'conquista.mapa';
+const K_TRICKS = 'conquista.truques';
 const K_HIDE = 'conquista.salaDispensada'; // cartão "Voltar para a sala" dispensado (o lugar continua guardado)
 const RESUME_MAX_AGE = 12 * 60 * 60 * 1000;
 
@@ -161,7 +163,28 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       onDismissResume: (r) => store.set(K_HIDE, r.code),
       theme: themePref(),
       onTheme: setTheme,
+      onSecret: openSecret,
     });
+  }
+
+  // Cinco toques no símbolo da tela inicial: pede o código dos truques (js/truques.js).
+  const tricksOpen = () => store.get(K_TRICKS) === '1';
+  function openSecret() {
+    openSheet(ui.codeSheet({
+      open: tricksOpen(),
+      onLock: () => { store.set(K_TRICKS, null); ui.closeSheet(); },
+      onTry: async (code) => {
+        const ok = await checkCode(code).catch(() => false);
+        if (ok) { store.set(K_TRICKS, '1'); if (ui.sheetIsOpen('sheet-code')) openSecret(); }
+        return ok;
+      },
+    }));
+  }
+
+  let tricks = null; // folha de truques aberta
+  function openTricks() {
+    tricks = ui.tricksSheet({ read: () => session && session.tricks, onTrick: (cmd) => session.trick(cmd), gift: engine.TRICK_GIFT });
+    openSheet({ ...tricks, onClose: () => { tricks = null; } });
   }
 
   // Redesenha sem perder o que a pessoa está digitando.
@@ -618,7 +641,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     chain = chain
       .then(() => (g === gen ? handleState(st, events, g) : null))
       .catch((e) => console.error('[main] estado', e))
-      .then(() => { if (g === gen) queued -= 1; });
+      .then(() => { if (g === gen) queued -= 1; if (tricks) tricks.sync(); });
   }
 
   function syncPlaceQueue(st) {
@@ -969,7 +992,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
         toPlace: left.total,
         free: left.free,
         regional: Object.entries(left.regional).map(([id, n]) => ({ name: regionName(id), n })),
-        calc: armyCount(st, me, st.turn.traded || 0),
+        calc: { ...armyCount(st, me, st.turn.traded || 0), trick: st.turn.trick || 0 },
         mustTrade: hand.length >= 5,
         canTrade: safe(() => engine.tradeSets(hand), []).length > 0,
         cardsCount: hand.length,
@@ -1367,6 +1390,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       items.push({ icon: 'book', label: 'Como jogar', id: 'menu-rules', onClick: openRules });
       items.push({ icon: 'expand', label: 'Ver o mapa inteiro', id: 'menu-reset', onClick: () => { ui.closeSheet(); safe(() => map.resetView()); } });
     }
+    if (tricksOpen() && session.isHost && session.tricks) items.push({ icon: 'bolt', label: 'Truques', id: 'menu-tricks', onClick: openTricks });
     const heir = kind === 'online' && session.isHost ? session.heir : null;
     items.push({
       icon: 'exit', label: 'Sair da partida', danger: true, id: 'menu-leave',

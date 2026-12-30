@@ -2,7 +2,7 @@
 // O anfitrião é a autoridade: valida cada ação com o engine e envia a cada
 // jogador o estado já redigido para ele. O modo local usa o mesmo engine, sem rede.
 
-import { createGame, applyAction, redactFor, botAction, validRng, STATE_VERSION } from './engine.js';
+import { createGame, applyAction, applyTrick, tricksOf, redactFor, botAction, validRng, STATE_VERSION } from './engine.js';
 import { MAPS } from './maps/index.js';
 import { createRelayTransport } from './relay.js';
 
@@ -276,7 +276,10 @@ export function packState(state, events, left = null, maxBytes = MAX_STATE_BYTES
 // Vai só para até RESERVES convidados. Quem abrir as ferramentas do navegador consegue ler a cópia,
 // como o dono da sala já conseguia: entre amigos, é o preço de a partida não morrer com um aparelho.
 export function packBackup(data, rank, maxBytes = MAX_STATE_BYTES) {
-  const make = (n) => ({ t: 'backup', rank, data: { ...data, full: { ...data.full, log: n ? data.full.log.slice(-n) : [] } } });
+  // Os truques são de quem criou a sala: não vão na cópia nem passam para outro dono.
+  const { tricks, ...full } = data.full;
+  const { trick, ...turn } = full.turn;
+  const make = (n) => ({ t: 'backup', rank, data: { ...data, full: { ...full, turn, log: n ? full.log.slice(-n) : [] } } });
   for (const n of [20, 6]) {
     const msg = make(n);
     if (bytesOf(msg) <= maxBytes) return msg;
@@ -610,6 +613,12 @@ function createRunner({ full, botDelay, turnLimit = 0, manualClock = false, onCh
       onChange([...before, ...r.events]);
       // Depois de uma batalha espera o dobro, para dar para ver os dados.
       runner.scheduleBot(r.events.some((e) => e.type === 'roll') ? 2 : 1);
+    },
+    // Truque do dono da sala. Devolve se os outros precisam receber o estado novo.
+    trick(pid, cmd) {
+      const r = applyTrick(full, pid, cmd);
+      full = r.state;
+      return r.visible;
     },
     scheduleBot(factor = 1) {
       if (stopped || botTimer || !full || full.turn.phase === 'over') return;
@@ -1072,6 +1081,14 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       runner.apply(me, action);
       return true;
     }),
+    // Brincadeira do dono da sala (js/truques.js). Não existe para convidados.
+    trick: hostOnly((cmd) => {
+      if (closing || !runner) throw new Error('A partida ainda não começou.');
+      if (runner.trick(me, cmd)) broadcastState([]);
+      else save();
+      return true;
+    }),
+    get tricks() { return playing() && !closing ? tricksOf(runner.full, me) : null; },
     // Mapa, tempo e modo: na sala de espera ou entre uma partida e outra.
     setMode: hostOnly((m) => {
       if (playing()) throw new Error('A partida já começou.');
@@ -1652,6 +1669,15 @@ export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos
     skipOffline: () => false,
     leave() { runner.stop(); },
   };
+
+  // Truques só com uma pessoa no aparelho: com mais gente, não há um dono.
+  if (humans.length === 1) {
+    const { id } = humans[0];
+    session.trick = (cmd) => {
+      try { if (runner.trick(id, cmd)) refresh([]); return true; } catch (e) { ev.emit('error', e.message); return false; }
+    };
+    Object.defineProperty(session, 'tricks', { get: () => (runner.full.turn.phase === 'over' ? null : tricksOf(runner.full, id)) });
+  }
 
   function notLocal() {
     ev.emit('error', 'Não disponível no modo local.');
