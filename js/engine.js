@@ -624,7 +624,7 @@ function eliminate(state, who, by) {
   log(state, `${killer.name} eliminou ${dead.name}.`);
   // Quem tinha esse alvo e não foi quem eliminou passa a precisar de territórios.
   for (const p of state.players) {
-    if (p.id !== by && p.mission && p.mission.type === 'eliminate' && p.mission.targetId === who) {
+    if (p.alive && p.id !== by && p.mission && p.mission.type === 'eliminate' && p.mission.targetId === who) {
       // `lostTarget` avisa só o dono: o objetivo dos outros é redigido por redactFor.
       p.mission = { ...countMission(state), lostTarget: dead.name };
     }

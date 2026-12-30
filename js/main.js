@@ -767,7 +767,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     const hand = me ? handOf(st, me) : [];
     const meP = me ? playerById(st, me) : null;
     // O alvo foi eliminado por outro: avisa só o dono (no mesmo aparelho, quando ele o tiver na mão).
-    const lost = meP && meP.mission && meP.mission.lostTarget;
+    const lost = meP && meP.alive !== false && meP.mission && meP.mission.lostTarget;
     if (lost && missionSeen[me] !== lost && !isOver(st)) {
       missionSeen[me] = lost;
       ui.toast(`Seu alvo, ${lost}, foi eliminado por outro jogador. Novo objetivo: ${meP.mission.text}`, 'event', 7000);
@@ -792,7 +792,11 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     // troca obrigatória: abre as cartas uma vez por turno
     if (mine && st.turn.phase === 'reinforce' && hand.length >= 5 && autoCardsKey !== turnKey && !needHandoff) {
       autoCardsKey = turnKey;
-      setTimeout(() => { if (shown === st && !ui.sheetIsOpen()) openCards(); }, 250);
+      const k = turnKey; // o estado pode ser reenviado nesse meio-tempo (relógio)
+      setTimeout(() => {
+        if (turnKey === k && shown && canAct(shown) && shown.turn.phase === 'reinforce'
+          && handOf(shown, viewerId(shown)).length >= 5 && !ui.sheetIsOpen()) openCards();
+      }, 250);
     }
   }
 
