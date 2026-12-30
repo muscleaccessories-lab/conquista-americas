@@ -687,7 +687,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     if (validEpoch(saved.epoch)) epoch = saved.epoch;
     if (typeof saved.gid === 'string') gid = saved.gid;
     const seatHere = store.get(STORE_GUEST); // sobra de uma entrega que ninguém confirmou: aqui sou o dono
-    if (!takeover && seatHere && seatHere.code === code) store.remove(STORE_GUEST);
+    if (!takeover && seatHere && seatHere.code === code && seatHere.pid === me) store.remove(STORE_GUEST);
     players.forEach((p) => {
       if (p.isBot) return;
       p.online = p.id === me;
@@ -1349,6 +1349,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
       inherited = false;
       misses = 0;
       if (lostAt != null) lostAt = Date.now(); // dá tempo de achar quem assumiu antes de oferecer de novo
+      searchFrom = Date.now(); // a busca que já corre ganha uma janela nova
       if (!left && !conn) reconnectLoop();
       throw e;
     }
@@ -1501,15 +1502,16 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     }
   }
 
+  let searchFrom = 0; // começo da janela de reconexão
   async function reconnectLoop() {
     if (reconnecting || left || taking) return;
     reconnecting = true;
     setStatus('reconectando');
-    const started = Date.now();
+    searchFrom = Date.now();
     let wait = 1000;
     let tries = 0;
     // Enquanto houver a oferta de assumir, continua procurando: o dono pode voltar.
-    while (!left && !taking && !kicked && (session.canTakeOver || asking || Date.now() - started < reconnectWindowMs)) {
+    while (!left && !taking && !kicked && (session.canTakeOver || asking || Date.now() - searchFrom < reconnectWindowMs)) {
       try {
         // Também procura a sala no endereço seguinte, caso outra pessoa tenha assumido.
         const c = await connectOnce(tries);
@@ -1528,7 +1530,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
         if (e.code === 'peer-unavailable') misses += 1;
         if (e.fatal) { backup = null; lostAt = null; updateTakeover(); } // recusado: a sala está no ar
         if (e.fatal) { ev.emit('error', e.message); break; }
-        const rest = reconnectWindowMs - (Date.now() - started);
+        const rest = reconnectWindowMs - (Date.now() - searchFrom);
         await sleep(rest > 0 ? Math.min(wait, rest) : wait); // passada a janela, só segue se houver a oferta
         wait = Math.min(wait * 2, 8000);
       }

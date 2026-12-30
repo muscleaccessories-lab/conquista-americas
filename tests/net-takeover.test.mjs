@@ -660,3 +660,27 @@ test('reabrir a sala como dono apaga o lugar de convidado que sobrou da entrega 
   assert.equal(lastRoom(), null);
   beto.leave();
 });
+
+test('assumir que falha depois da janela de reconexão não desiste da sala', async () => {
+  const net = memoryNetwork();
+  const [da, db] = [device(), device()];
+  const [ta, tb] = [net.transport(), net.transport()];
+  da.use();
+  const host = await createHost({ name: 'Ana', transport: ta, botDelay: 0, resume: false });
+  db.use();
+  const beto = await joinRoom(host.code, { name: 'Beto', transport: tb, ...FAST, reconnectWindowMs: 8200 });
+  da.use();
+  host.start();
+  await until(() => beto.state);
+  await tick(30);
+  ta.cut();
+  await until(() => beto.canTakeOver);
+  await tick(8400); // a janela precisa passar da maior pausa entre buscas (8 s)
+  tb.mine.off = true; // sem rede bem na hora de assumir
+  await assert.rejects(beto.takeOver());
+  tb.mine.off = false;
+  ta.back();
+  await until(() => beto.status === 'online', 'Beto voltar sozinho');
+  beto.leave();
+  host.leave({ closeRoom: true });
+});
