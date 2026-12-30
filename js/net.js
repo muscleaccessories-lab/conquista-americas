@@ -2,7 +2,7 @@
 // O anfitrião é a autoridade: valida cada ação com o engine e envia a cada
 // jogador o estado já redigido para ele. O modo local usa o mesmo engine, sem rede.
 
-import { createGame, applyAction, redactFor, botAction, STATE_VERSION } from './engine.js';
+import { createGame, applyAction, redactFor, botAction, validRng, STATE_VERSION } from './engine.js';
 import { MAPS } from './maps/index.js';
 
 export const PEER_PREFIX = 'conquista-americas-v2-';
@@ -12,6 +12,8 @@ const BOT_DELAY = 700;
 const BOT_FAST = 0.45; // velocidade rápida
 export const TURN_LIMITS = [0, 60, 90, 120]; // segundos por turno (0 = sem limite)
 const OFFLINE_SKIP_MS = 60_000;
+const PAUSE_MS = 5_000; // aparelho do anfitrião parado por mais que isso (Safari em segundo plano)…
+const GRACE_MS = 15_000; // …o turno ganha esta folga em vez de acabar na hora
 const PING_MS = 4_000;
 const SILENCE_MS = 15_000;
 const STORE_HOST = 'conquista-americas:host';
@@ -43,12 +45,14 @@ const store = {
   },
 };
 
-function randomUint32() {
+function randomWords(n) {
   if (globalThis.crypto && globalThis.crypto.getRandomValues) {
-    return globalThis.crypto.getRandomValues(new Uint32Array(1))[0];
+    return [...globalThis.crypto.getRandomValues(new Uint32Array(n))];
   }
-  return Math.floor(Math.random() * 2 ** 32) >>> 0;
+  return Array.from({ length: n }, () => Math.floor(Math.random() * 2 ** 32) >>> 0);
 }
+const randomUint32 = () => randomWords(1)[0];
+const randomSeed = () => randomWords(4); // 128 bits para o sorteio da partida
 
 function randomToken() {
   return Array.from({ length: 4 }, () => randomUint32().toString(36)).join('');
@@ -88,11 +92,11 @@ function createEmitter() {
   };
 }
 
-// Salvo de versão antiga (sem v:2), vencido ou estragado é descartado sem erro.
+// Salvo de versão antiga (sem v:2 ou com o sorteio de 32 bits), vencido ou estragado é descartado sem erro.
 function usableSave(s) {
   return !!s && s.v === STATE_VERSION && !!s.code && Array.isArray(s.players)
     && Date.now() - (s.savedAt || 0) < SAVE_MAX_AGE
-    && (!s.full || (s.full.v === STATE_VERSION && validMap(s.full.mapId)));
+    && (!s.full || (s.full.v === STATE_VERSION && validMap(s.full.mapId) && validRng(s.full.rng)));
 }
 
 // Partida salva pelo anfitrião (para a tela inicial oferecer "voltar à partida").
@@ -293,9 +297,9 @@ export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } 
         });
         peer.on('error', (err) => {
           peer.destroy();
-          finish(reject, new Error(err.type === 'peer-unavailable'
+          finish(reject, Object.assign(new Error(err.type === 'peer-unavailable'
             ? 'Sala não encontrada. Confira o código.'
-            : 'Não foi possível conectar. Verifique a internet.'));
+            : 'Não foi possível conectar. Verifique a internet.'), { code: err.type }));
         });
       });
     },
@@ -321,18 +325,58 @@ function createRunner({ full, botDelay, turnLimit = 0, manualClock = false, onCh
     deadline = null;
   }
 
-  function startClock() {
-    stopClock();
-    if (stopped || !turnLimit || full.turn.phase === 'over' || current().isBot) return;
-    const { id } = current();
-    const key = turnKey();
-    deadline = Date.now() + turnLimit * 1000;
-    clockTimer = setTimeout(() => {
-      if (stopped || full.turn.phase === 'over' || turnKey() !== key) return;
-      runner.apply(id, { type: 'endTurn', force: true }, [{ type: 'timeout', who: id }]);
-    }, turnLimit * 1000);
+  function arm(ms) {
+    clearTimeout(clockTimer);
+    deadline = Date.now() + ms;
+    clockTimer = setTimeout(onDue, ms);
     if (clockTimer.unref) clockTimer.unref();
   }
+
+  function startClock() {
+    stopClock();
+    graced = false;
+    if (stopped || !turnLimit || full.turn.phase === 'over' || current().isBot) return;
+    arm(turnLimit * 1000);
+  }
+
+  // ---- anfitrião em segundo plano ----
+  // Com a página suspensa os temporizadores param e as jogadas dos convidados não chegam.
+  let hiddenAt = null;
+  let graced = false; // folga já dada com a página escondida: não se repete sem ninguém olhando
+  const doc = globalThis.document;
+  const win = typeof globalThis.addEventListener === 'function' ? globalThis : null;
+  const hidden = () => !!doc && doc.visibilityState === 'hidden';
+  const pausedFor = () => (hiddenAt == null ? 0 : Date.now() - hiddenAt);
+
+  function giveGrace() {
+    arm(GRACE_MS);
+    onChange([]); // todos recebem o prazo novo
+  }
+
+  function onDue() {
+    if (stopped || deadline == null || full.turn.phase === 'over') return;
+    const late = Date.now() - deadline;
+    // O temporizador só atrasa tanto assim se o aparelho parou.
+    if ((late > PAUSE_MS || (late > 1500 && pausedFor() > PAUSE_MS)) && !graced) {
+      graced = hidden();
+      giveGrace();
+      return;
+    }
+    const { id } = current();
+    runner.apply(id, { type: 'endTurn', force: true }, [{ type: 'timeout', who: id }]);
+  }
+
+  function onVisibility() {
+    if (hidden()) { if (hiddenAt == null) hiddenAt = Date.now(); return; }
+    const pause = pausedFor();
+    hiddenAt = null;
+    graced = false;
+    if (stopped || deadline == null) return;
+    const left = deadline - Date.now();
+    if (Math.max(pause, -left) > PAUSE_MS) { if (left < GRACE_MS - 1000) giveGrace(); } else if (left <= 0) onDue();
+  }
+  if (doc && doc.addEventListener) doc.addEventListener('visibilitychange', onVisibility);
+  if (win) win.addEventListener('pageshow', onVisibility);
 
   // Turno novo: relógio novo. Com manualClock (vários no mesmo aparelho) ele só anda
   // quando a pessoa confirma que pegou o aparelho.
@@ -381,6 +425,8 @@ function createRunner({ full, botDelay, turnLimit = 0, manualClock = false, onCh
       clearTimeout(botTimer);
       botTimer = null;
       stopClock();
+      if (doc && doc.removeEventListener) doc.removeEventListener('visibilitychange', onVisibility);
+      if (win) win.removeEventListener('pageshow', onVisibility);
     },
   };
   syncClock();
@@ -601,6 +647,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   }, PING_MS);
   if (heartbeat.unref) heartbeat.unref();
 
+  const playing = () => !!runner && runner.full.turn.phase !== 'over';
   const hostOnly = (fn) => (...args) => {
     try { return fn(...args); } catch (e) { ev.emit('error', e.message); return false; }
   };
@@ -620,22 +667,23 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       runner.apply(me, action);
       return true;
     }),
+    // Mapa, tempo e modo: na sala de espera ou entre uma partida e outra.
     setMode: hostOnly((m) => {
-      if (runner) throw new Error('A partida já começou.');
+      if (playing()) throw new Error('A partida já começou.');
       if (m !== 'objetivos' && m !== 'dominacao') throw new Error('Modo de jogo inválido.');
       mode = m;
       broadcastLobby();
       return true;
     }),
     setMap: hostOnly((id) => {
-      if (runner) throw new Error('A partida já começou.');
+      if (playing()) throw new Error('A partida já começou.');
       if (!validMap(id)) throw new Error('Mapa inválido.');
       mapId = id;
       broadcastLobby();
       return true;
     }),
     setTurnLimit: hostOnly((n) => {
-      if (runner) throw new Error('A partida já começou.');
+      if (playing()) throw new Error('A partida já começou.');
       if (!validLimit(n)) throw new Error('Tempo por turno inválido.');
       turnLimit = n;
       broadcastLobby();
@@ -683,7 +731,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     // Também serve para "Nova partida nesta sala": se a anterior acabou, recria o jogo
     // com os mesmos jogadores (os convidados recebem o novo estado e voltam ao jogo).
     start: hostOnly(() => {
-      if (runner && runner.full.turn.phase !== 'over') throw new Error('A partida já começou.');
+      if (playing()) throw new Error('A partida já começou.');
       if (players.length < 2) throw new Error('São precisos pelo menos 2 jogadores.');
       if (runner) { runner.stop(); runner = null; }
       // Quem saiu na tela final fica fora; se faltar gente, o computador assume o lugar.
@@ -694,7 +742,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
         players: players.map(({ id, name: n, isBot }) => ({ id, name: n, isBot })),
         mode,
         mapId,
-        seed: randomUint32(),
+        seed: randomSeed(),
       }));
       broadcastLobby();
       broadcastState([]);
@@ -1020,7 +1068,7 @@ export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos
   }
 
   const runner = createRunner({
-    full: createGame({ players, mode, mapId, seed: seed == null ? randomUint32() : seed }),
+    full: createGame({ players, mode, mapId, seed: seed == null ? randomSeed() : seed }),
     botDelay,
     turnLimit,
     manualClock: humans.length > 1,

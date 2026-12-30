@@ -380,18 +380,24 @@ export function openSheet({ title, subtitle, content, footer, cls = '', onClose 
   const backdrop = h('div', { class: 'sheet-backdrop', onClick: (e) => { if (e.target === backdrop) closeSheet(); } }, panel);
   const onKey = (e) => { if (e.key === 'Escape') closeSheet(); };
   document.addEventListener('keydown', onKey);
+  // Com a folha aberta, o resto da página não recebe foco nem é lido (só os avisos).
+  const behind = [...document.body.children].filter((el) => !el.inert && !el.classList.contains('toasts'));
+  behind.forEach((el) => { el.inert = true; });
   document.body.append(backdrop);
   requestAnimationFrame(() => { backdrop.classList.add('is-open'); panel.focus({ preventScroll: true }); });
-  openSheetRef = { backdrop, onKey, onClose, prevFocus, panel };
+  openSheetRef = { backdrop, onKey, onClose, prevFocus, panel, behind };
   return openSheetRef;
 }
 export function closeSheet() {
   if (!openSheetRef) return;
-  const { backdrop, onKey, onClose, prevFocus } = openSheetRef;
+  const { backdrop, onKey, onClose, prevFocus, behind } = openSheetRef;
   openSheetRef = null;
   document.removeEventListener('keydown', onKey);
+  behind.forEach((el) => { el.inert = false; });
   backdrop.remove();
-  if (prevFocus && prevFocus.focus) prevFocus.focus({ preventScroll: true });
+  // O botão que abriu a folha pode ter sido refeito enquanto ela estava aberta.
+  const back = prevFocus && !prevFocus.isConnected && prevFocus.id ? document.getElementById(prevFocus.id) : prevFocus;
+  if (back && back.focus) back.focus({ preventScroll: true });
   if (onClose) onClose();
 }
 export function sheetIsOpen(cls) {
@@ -402,7 +408,7 @@ export function sheetIsOpen(cls) {
 /* Tela: Início                                                        */
 /* ------------------------------------------------------------------ */
 
-export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin, onLocal, onBots, onResume, onRules }) {
+export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin, onLocal, onBots, onResume, onDismissResume, onRules }) {
   const nameInput = h('input', {
     id: 'home-name', class: 'input', type: 'text', maxlength: '16', autocomplete: 'nickname',
     autocapitalize: 'words', spellcheck: 'false', placeholder: 'Como quer ser chamado', value: name || '',
@@ -433,11 +439,18 @@ export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin,
         brandMark(),
         h('h1', { class: 'home-title' }, 'Conquista das Américas'),
         h('p', { class: 'home-lede' }, 'Estratégia por turnos, com exércitos, dados e objetivos secretos. Jogue com amigos pelo celular ou PC, cada um no seu aparelho.')),
-      resume ? h('button', { type: 'button', class: 'resume', id: 'btn-resume', onClick: () => onResume(resume) },
-        h('span', { class: 'resume-text' },
-          h('span', { class: 'resume-title' }, 'Voltar para a sala ', h('strong', null, resume.code)),
-          h('span', { class: 'resume-desc' }, resume.isHost ? 'Você é o anfitrião desta sala' : 'Reconectar como o mesmo jogador')),
-        icon('arrow')) : null,
+      resume ? h('div', { class: 'resume', id: 'resume-card' },
+        h('button', { type: 'button', class: 'resume-go', id: 'btn-resume', onClick: () => onResume(resume) },
+          h('span', { class: 'resume-text' },
+            h('span', { class: 'resume-title' }, 'Voltar para a sala ', h('strong', null, resume.code)),
+            h('span', { class: 'resume-desc' }, resume.isHost ? 'Você é o anfitrião desta sala'
+              : resume.missing ? 'O anfitrião não foi encontrado. Tente mais tarde ou dispense este aviso.' : 'Reconectar como o mesmo jogador')),
+          icon('arrow')),
+        resume.isHost ? null : iconButton('close', `Dispensar a sala ${resume.code}`, (e) => {
+          e.currentTarget.closest('.resume').remove();
+          nameInput.focus({ preventScroll: true });
+          onDismissResume(resume);
+        }, { class: 'btn-icon-quiet', attrs: { id: 'btn-resume-dismiss' } })) : null,
       h('div', { class: 'field' },
         h('label', { class: 'label', for: 'home-name' }, 'Seu nome'),
         nameInput, hint),
@@ -583,6 +596,33 @@ export function renderLocalSetup(root, { vsBots, name = '', colors, maps, mapId 
 /* Tela: Sala de espera                                                */
 /* ------------------------------------------------------------------ */
 
+// Mapa, tempo e modo: na sala de espera e, entre uma partida e outra, na tela final do anfitrião.
+function matchControls({ maps, onMap, onLimit, onMode }) {
+  const section = (title, ...kids) => h('section', { class: 'stack' }, h('h2', { class: 'section-title' }, title), ...kids);
+  const map = mapPicker(maps, null, onMap);
+  const limit = segmented('Tempo por turno', LIMIT_OPTIONS, 0, onLimit);
+  const mode = segmented('Modo de vitória', MODE_OPTIONS, 'objetivos', onMode);
+  const help = h('p', { class: 'muted small' });
+  return {
+    nodes: [
+      section('Mapa', map),
+      section('Tempo por turno', limit, h('p', { class: 'muted small' }, LIMIT_HELP)),
+      section('Modo de vitória', mode, help)],
+    set(m) {
+      map.set(m.map.id);
+      limit.set(m.limit);
+      mode.set(m.mode);
+      help.textContent = MODE_HELP[m.mode];
+    },
+  };
+}
+const matchOf = (lobby, maps) => ({
+  map: maps.find((m) => m.id === lobby?.mapId) || maps[0],
+  limit: lobby?.turnLimit || 0,
+  mode: lobby?.mode || 'objetivos',
+});
+const matchText = ({ map, limit, mode }) => `${map.name}, ${limitLabel(limit).toLowerCase()}, modo ${mode === 'dominacao' ? 'Dominação' : 'Objetivos'}`;
+
 export function renderLobby(root, h0) {
   const { code, link, canShare, onBack, onCopy, onShare, maps, onAddBot, onRemove, onMode, onMap, onLimit, onRules, onStart, onReconnect } = h0;
   const players = h('ul', { class: 'list lobby-players', id: 'lobby-players' });
@@ -635,27 +675,14 @@ export function renderLobby(root, h0) {
           isHost && p.id !== me ? iconButton('close', `Remover ${p.name}`, () => onRemove(p.id), { class: 'btn-icon-quiet' }) : null);
       }));
       botBtn.hidden = !isHost || ps.length >= 6;
-      const mode = lobby?.mode || 'objetivos';
-      const map = maps.find((m) => m.id === lobby?.mapId) || maps[0];
-      const limit = lobby?.turnLimit || 0;
+      const { map, limit, mode } = matchOf(lobby, maps);
       const section = (title, ...kids) => h('section', { class: 'stack' }, h('h2', { class: 'section-title' }, title), ...kids);
       if (isHost) {
         if (!controls) {
-          controls = {
-            map: mapPicker(maps, map.id, onMap),
-            limit: segmented('Tempo por turno', LIMIT_OPTIONS, limit, onLimit),
-            mode: segmented('Modo de vitória', MODE_OPTIONS, mode, onMode),
-            help: h('p', { class: 'muted small' }),
-          };
-          options.replaceChildren(
-            section('Mapa', controls.map),
-            section('Tempo por turno', controls.limit, h('p', { class: 'muted small' }, LIMIT_HELP)),
-            section('Modo de vitória', controls.mode, controls.help));
+          controls = matchControls({ maps, onMap, onLimit, onMode });
+          options.replaceChildren(...controls.nodes);
         }
-        controls.map.set(map.id);
-        controls.limit.set(limit);
-        controls.mode.set(mode);
-        controls.help.textContent = MODE_HELP[mode];
+        controls.set({ map, limit, mode });
       } else if (shownOptions !== `${map.id}:${limit}:${mode}`) {
         shownOptions = `${map.id}:${limit}:${mode}`;
         options.replaceChildren(section('Partida',
@@ -700,7 +727,35 @@ export function renderMessage(root, { title, text, action, onAction }) {
 /* Tela: Jogo (HUD sobre o mapa)                                       */
 /* ------------------------------------------------------------------ */
 
+const LOCK_MS = 500;
+const LOCK_MAX_MS = 1500;
+
 export function createGameScreen(root, cb) {
+  // Toque duplo: logo depois que o painel muda, o segundo toque cairia num botão que a pessoa
+  // ainda não viu. Encerrar, ocupar e confirmar a passagem ficam travados por um instante;
+  // tocar durante a trava a renova, até LOCK_MAX_MS. Atacar e colocar não têm trava.
+  let lockUntil = 0;
+  let lockSince = 0;
+  let lockTimer = null;
+  const now = () => performance.now();
+  const paintLock = () => {
+    clearTimeout(lockTimer);
+    const left = lockUntil - now();
+    for (const b of root.querySelectorAll('.is-guarded')) {
+      if (left > 0) b.setAttribute('aria-disabled', 'true');
+      else b.removeAttribute('aria-disabled');
+    }
+    if (left > 0) lockTimer = setTimeout(paintLock, left + 1);
+  };
+  const lock = () => { lockSince = now(); lockUntil = lockSince + LOCK_MS; paintLock(); };
+  function guarded(label, onClick, opts) {
+    return button(label, () => {
+      if (now() < lockUntil) { lockUntil = Math.min(now() + LOCK_MS, lockSince + LOCK_MAX_MS); paintLock(); return; }
+      lock(); // e o próprio botão não dispara duas vezes
+      onClick();
+    }, { ...opts, cls: `${(opts && opts.cls) || ''} is-guarded` });
+  }
+
   const mapEl = h('div', { id: 'map', class: 'map', 'aria-label': 'Mapa' });
   const turnDot = dot('#999', 'dot');
   const turnName = h('span', { class: 'turn-name' });
@@ -741,7 +796,7 @@ export function createGameScreen(root, cb) {
   const panelHead = h('div', { class: 'panel-part' });
   const panelBody = h('div', { class: 'panel-part' });
   // A mesa de dados fica sempre no mesmo lugar do painel: trocar o resto não corta a rolagem.
-  const panel = h('section', { class: 'hud-panel', id: 'panel' }, panelHead, board.el, panelBody);
+  const panel = h('section', { class: 'hud-panel', id: 'panel', tabindex: '-1', 'aria-label': 'Painel da jogada' }, panelHead, board.el, panelBody);
   const overlay = h('div', { class: 'handoff', hidden: true });
 
   root.replaceChildren(h('main', { class: 'screen screen-game' }, mapEl, banner, topbar, panel, overlay));
@@ -750,6 +805,8 @@ export function createGameScreen(root, cb) {
   // --hud-top / --hud-bottom em px e o atributo data-hud-insets="top,right,bottom,left".
   // Dentro de um turno a altura reservada ao painel só cresce, para o mapa não ficar pulando.
   // Quando os outros jogam, o espaço da mesa de dados já fica reservado.
+  const [, , vbW, vbH] = String(cb.viewBox || '').trim().split(/[\s,]+/).map(Number);
+  const aspect = vbW / vbH || 0;
   let panelReserve = 0;
   const boardRoom = () => (panel.classList.contains('is-watching') && board.el.hidden ? 180 : 0);
   const publishInsets = () => {
@@ -762,10 +819,10 @@ export function createGameScreen(root, cb) {
     if (fromBottom) panelReserve = Math.min(Math.max(panelReserve, Math.round(vh - pr.top) + boardRoom()), Math.round(vh * 0.55));
     const bottom = fromBottom ? panelReserve : 0;
     const left = fromBottom ? 0 : Math.round(pr.right);
-    // tela larga (PC): mapa em pé fica no centro; mapa deitado (Mundo) usa todo o espaço ao lado do painel
-    const vb = mapEl.querySelector('svg')?.viewBox.baseVal;
-    const wide = !!vb && vb.width > vb.height * 1.2;
-    const right = left && !wide && vw - 2 * left >= vh * 0.6 ? left : 0;
+    // tela larga (PC): o mapa fica no centro da tela se couber ali na altura toda (mapas em pé);
+    // senão (Mundo, deitado) usa todo o espaço ao lado do painel. Vale a proporção do desenho
+    // original: o viewBox do SVG já foi alterado por estas margens.
+    const right = left && aspect && vw - 2 * left >= (vh - top) * aspect ? left : 0;
     mapEl.style.setProperty('--hud-top', `${top}px`);
     mapEl.style.setProperty('--hud-bottom', `${bottom}px`);
     mapEl.style.setProperty('--hud-left', `${left}px`);
@@ -781,7 +838,22 @@ export function createGameScreen(root, cb) {
   let destroyed = false;
 
   let lastKey = null;
+  let lastShape = null; // o que muda os botões de lugar: fase e escolhas de origem e destino
   let ui = { dice: null, slider: null };
+
+  // O painel é refeito a cada estado: o foco volta ao controle equivalente ou, se ele não
+  // existe mais, ao painel (nunca a um botão novo).
+  function keepFocus(rebuild) {
+    const a = document.activeElement;
+    const inside = a && a !== panel && panel.contains(a);
+    const label = inside && a.getAttribute('aria-label');
+    rebuild();
+    if (!inside || a.isConnected) return;
+    const same = [...panel.querySelectorAll('button, input')].find((el) => !el.disabled && (a.id ? el.id === a.id
+      : a.dataset.value != null ? el.dataset.value === a.dataset.value
+        : label && el.getAttribute('aria-label') === label));
+    (same || panel).focus({ preventScroll: true });
+  }
 
   function setPanel(model) {
     const key = JSON.stringify(model);
@@ -789,8 +861,14 @@ export function createGameScreen(root, cb) {
     lastKey = key;
     panel.className = `hud-panel panel-${model.kind}${model.compact ? ' is-compact' : ''}${model.watching ? ' is-watching' : ''}`;
     const { head = [], body = [] } = buildPanel(model);
-    panelHead.replaceChildren(...head.filter(Boolean));
-    panelBody.replaceChildren(...body.filter(Boolean));
+    keepFocus(() => {
+      panelHead.replaceChildren(...head.filter(Boolean));
+      panelBody.replaceChildren(...body.filter(Boolean));
+    });
+    const shape = `${model.kind}:${!!model.from}:${!!model.to}`;
+    if (shape !== lastShape) lock();
+    else paintLock();
+    lastShape = shape;
     const b = model.board;
     if (!b) board.hide();
     else if (b.roll) {
@@ -881,7 +959,7 @@ export function createGameScreen(root, cb) {
       }
 
       case 'attack': {
-        const end = button('Encerrar', () => cb.onEndAttack(), { variant: 'quiet', attrs: { id: 'btn-end-attack', 'aria-label': 'Encerrar ataques' } });
+        const end = guarded('Encerrar', () => cb.onEndAttack(), { variant: 'quiet', attrs: { id: 'btn-end-attack', 'aria-label': 'Encerrar ataques' } });
         if (!m.from) {
           return {
             head: [h('div', { class: 'row-between' }, h('p', { class: 'panel-title' }, 'Ataque'), end),
@@ -914,31 +992,31 @@ export function createGameScreen(root, cb) {
         return {
           head: [h('p', { class: 'panel-title' }, `${m.to.name} é seu`),
             h('p', { class: 'hint' }, `Quantos exércitos entram, vindos de ${m.from.name}?`)],
-          body: [h('div', { class: 'occupy-row' }, Array.from({ length: m.max - m.min + 1 }, (_, i) => m.min + i).map((n) => button(String(n), () => cb.onOccupy(n), {
+          body: [h('div', { class: 'occupy-row' }, Array.from({ length: m.max - m.min + 1 }, (_, i) => m.min + i).map((n) => guarded(String(n), () => cb.onOccupy(n), {
             variant: n === m.max ? 'primary' : 'secondary', cls: 'btn-lg', attrs: { id: `btn-occupy-${n}`, 'aria-label': `Passar ${n}` },
           })))],
         };
 
       case 'move': {
-        const end = button('Encerrar turno', () => cb.onEndTurn(), { variant: m.to ? 'quiet' : 'primary', attrs: { id: 'btn-end-turn' } });
+        // Encerrar turno fica sempre à esquerda e Mover à direita: nenhum ocupa o lugar do outro,
+        // nem o de "Encerrar" (ataques), que fica à direita no painel de ataque.
+        const actions = h('div', { class: 'btn-row' },
+          guarded('Encerrar turno', () => cb.onEndTurn(), { variant: m.to ? 'quiet' : 'primary', attrs: { id: 'btn-end-turn' } }),
+          button('Mover', () => cb.onMove(ui.slider.value), { variant: m.to ? 'primary' : 'secondary', disabled: !m.to, attrs: { id: 'btn-move' } }));
         if (!m.from) {
           return {
             head: [h('p', { class: 'panel-title' }, 'Movimento'),
               h('p', { class: 'hint' }, m.anySource
                 ? 'Leve exércitos para territórios vizinhos seus, quantas vezes quiser. Cada exército anda uma vez por turno.'
                 : 'Nenhum exército pode andar agora.'),
-              end],
+              actions],
           };
         }
         const head = [terrLine(m.from, m.to, () => cb.onClear())];
         if (!m.to) {
-          return { head: [...head, h('p', { class: 'hint' }, m.targetsCount ? `${m.max === 1 ? '1 exército pode' : `${m.max} exércitos podem`} sair daqui. Toque no vizinho de destino.` : 'Sem território seu ao lado. Escolha outro.'), end] };
+          return { head: [...head, h('p', { class: 'hint' }, m.targetsCount ? `${m.max === 1 ? '1 exército pode' : `${m.max} exércitos podem`} sair daqui. Toque no vizinho de destino.` : 'Sem território seu ao lado. Escolha outro.'), actions] };
         }
-        return {
-          head: [...head,
-            sliderBlock(1, m.max, m.max, m.max === 1 ? 'exército' : 'exércitos'),
-            h('div', { class: 'btn-row' }, end, button('Mover', () => cb.onMove(ui.slider.value), { variant: 'primary', attrs: { id: 'btn-move' } }))],
-        };
+        return { head: [...head, sliderBlock(1, m.max, m.max, m.max === 1 ? 'exército' : 'exércitos'), actions] };
       }
       default:
         return { head: [h('p', { class: 'hint' }, m.text || '')] };
@@ -1025,22 +1103,31 @@ export function createGameScreen(root, cb) {
     setPanel,
     showHandoff({ name, color, sub, onConfirm }) {
       overlay.hidden = false;
-      const btn = button(`Sou ${name}, mostrar`, () => onConfirm(), { variant: 'primary', cls: 'btn-lg btn-block', attrs: { id: 'btn-handoff' } });
+      for (const el of overlay.parentElement.children) el.inert = el !== overlay;
+      const btn = guarded(`Sou ${name}, mostrar`, () => onConfirm(), { variant: 'primary', cls: 'btn-lg btn-block', attrs: { id: 'btn-handoff' } });
       overlay.replaceChildren(h('div', { class: 'handoff-card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'handoff-title' },
         h('span', { class: 'handoff-avatar', style: { background: color }, 'aria-hidden': 'true' }, (name || '?').trim().charAt(0).toUpperCase()),
         h('p', { class: 'handoff-kicker' }, 'Passe o aparelho para'),
         h('h1', { class: 'handoff-name', id: 'handoff-title' }, name),
         h('p', { class: 'muted' }, sub),
         btn));
+      lock();
       setTimeout(() => btn.focus({ preventScroll: true }), 30);
     },
-    hideHandoff() { overlay.hidden = true; overlay.replaceChildren(); },
+    hideHandoff() {
+      const focused = overlay.contains(document.activeElement);
+      overlay.hidden = true;
+      overlay.replaceChildren();
+      for (const el of overlay.parentElement.children) el.inert = false;
+      if (focused) panel.focus({ preventScroll: true });
+    },
     get handoffVisible() { return !overlay.hidden; },
     // Desliga observadores e ouvintes da janela (chamar ao sair ou recriar a tela).
     destroy() {
       if (destroyed) return;
       destroyed = true;
       clearInterval(clockTimer);
+      clearTimeout(lockTimer);
       if (ro) ro.disconnect();
       ro = null;
       window.removeEventListener('resize', publishInsets);
@@ -1106,13 +1193,16 @@ export function rulesSheet() {
     content: h('div', { class: 'rules' },
       part('Para vencer',
         'Cumpra o seu objetivo secreto antes dos outros. No modo Dominação, tome o mapa inteiro.',
-        'O objetivo só vale da segunda rodada em diante.'),
+        'O objetivo só vale da segunda rodada em diante e a vitória é conferida na sua vez.',
+        'Também vence quem ficar sozinho no mapa.',
+        'Se o seu alvo for eliminado por outro jogador, o seu objetivo vira ter um certo número de territórios. Só você recebe o aviso.'),
       part('Começo',
         'A ordem e os territórios são sorteados, com 1 exército em cada.',
         'Na primeira rodada todo mundo só coloca exércitos.'),
       part('Reforço',
         'Você recebe metade do número de territórios que tem, com mínimo de 3, e coloca onde quiser.',
-        'Região completa rende exércitos extras, que só podem ficar nela.'),
+        'Região completa rende exércitos extras, que só podem ficar nela.',
+        'Com tempo por turno: se ele acabar, o jogo coloca os exércitos que faltam e passa a vez.'),
       part('Ataque',
         'Saia de um território com 2 ou mais exércitos contra um vizinho inimigo. Pode atacar quantas vezes quiser.',
         'Cada lado rola até 3 dados. O ataque sempre deixa 1 exército em casa, que não rola.',
@@ -1126,7 +1216,7 @@ export function rulesSheet() {
         h('div', { class: 'rule-syms' }, ['sol', 'montanha', 'onda', 'coringa'].map(sym)),
         h('ul', { class: 'rule-list' },
           h('li', null, 'Conquistou algo no turno? Ganha 1 carta ao encerrar.'),
-          h('li', null, 'Troque 3 iguais ou 3 diferentes no começo do seu turno. O coringa vale por qualquer símbolo.'),
+          h('li', null, 'Troque 3 iguais ou 3 diferentes no começo do seu turno, antes de colocar o último exército. O coringa vale por qualquer símbolo.'),
           h('li', null, 'As trocas rendem 4, 6, 8, 10, 12, 15, 20 e daí de 5 em 5. A conta é da mesa toda.'),
           h('li', null, 'Carta de um território seu soma 2 exércitos direto nele.'),
           h('li', null, 'Com 5 cartas a troca é obrigatória. Quem elimina um jogador fica com as cartas dele.')))),
@@ -1134,11 +1224,12 @@ export function rulesSheet() {
   };
 }
 
-export function missionSheet({ text, mode }) {
+export function missionSheet({ text, mode, lostTarget }) {
   return {
     title: 'Meu objetivo',
     subtitle: mode === 'dominacao' ? 'Modo Dominação' : 'Secreto: não mostre aos outros',
-    content: h('div', { class: 'mission' }, h('span', { class: 'mission-icon' }, icon('flag')), h('p', { class: 'mission-text', id: 'mission-text' }, text)),
+    content: h('div', { class: 'mission' }, h('span', { class: 'mission-icon' }, icon('flag')), h('div', { class: 'stack' }, h('p', { class: 'mission-text', id: 'mission-text' }, text),
+      lostTarget ? h('p', { class: 'muted small', id: 'mission-changed' }, `Seu alvo era ${lostTarget}, que foi eliminado por outro jogador. Só você sabe disso.`) : null)),
     cls: 'sheet-mission',
   };
 }
@@ -1184,7 +1275,15 @@ export function confirmSheet({ title, text, confirm, onConfirm, danger }) {
 /* Tela: Fim de jogo                                                   */
 /* ------------------------------------------------------------------ */
 
-export function renderOver(root, { winner, isMe, missionText, mode, round, standings, total, onAgain, againLabel, againNote, onHome }) {
+export function renderOver(root, { winner, isMe, missionText, mode, round, standings, total, onAgain, againLabel, next, onHome }) {
+  // Próxima partida na mesma sala: o anfitrião escolhe; os convidados só veem.
+  const nextText = h('span', { class: 'next-text', id: 'next-match', 'aria-live': 'polite' });
+  const controls = next && next.canChange ? matchControls(next) : null;
+  const nextBox = !next ? null : controls
+    ? h('details', { class: 'next-match' },
+      h('summary', { id: 'next-summary' }, h('span', { class: 'next-title' }, 'Próxima partida'), nextText, h('span', { class: 'next-change' }, 'Trocar mapa, tempo ou modo')),
+      h('div', { class: 'stack-lg next-options' }, controls.nodes))
+    : h('div', { class: 'next-match' }, h('span', { class: 'next-title' }, 'Próxima partida'), nextText);
   root.replaceChildren(screen('screen-over',
     h('div', { class: 'over-wrap' },
       h('div', { class: 'over-hero' },
@@ -1201,8 +1300,17 @@ export function renderOver(root, { winner, isMe, missionText, mode, round, stand
           h('span', { class: 'standing-name' }, s.name),
           h('span', { class: 'standing-bar', 'aria-hidden': 'true' }, h('i', { style: { width: `${Math.round((s.count / total) * 100)}%`, background: s.color } })),
           h('span', { class: 'standing-n' }, s.alive ? s.count : 'fora'))))),
+      nextBox,
       h('div', { class: 'over-actions' },
         onAgain ? button(againLabel || 'Jogar de novo', onAgain, { variant: 'primary', cls: 'btn-lg btn-block', iconName: 'restart', attrs: { id: 'btn-again' } }) : null,
-        againNote ? h('p', { class: 'muted small center' }, againNote) : null,
+        next && !next.canChange ? h('p', { class: 'muted small center' }, 'O anfitrião pode começar outra partida nesta sala. Fique nesta tela para entrar nela.') : null,
         button('Voltar ao início', onHome, { variant: 'secondary', cls: 'btn-lg btn-block', attrs: { id: 'btn-home' } })))));
+  return {
+    updateNext(lobby) {
+      if (!next) return;
+      const m = matchOf(lobby, next.maps);
+      nextText.textContent = matchText(m);
+      if (controls) controls.set(m);
+    },
+  };
 }

@@ -17,6 +17,7 @@ const K_LAST = 'conquista.ultimaSala';
 const K_SOUND = 'conquista.som';
 const K_FAST = 'conquista.rapida';
 const K_MAP = 'conquista.mapa';
+const K_HIDE = 'conquista.salaDispensada'; // cartão "Voltar para a sala" dispensado (o lugar continua guardado)
 const RESUME_MAX_AGE = 12 * 60 * 60 * 1000;
 
 const store = {
@@ -68,6 +69,10 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
   let lastRoll = null;
   let tradeBonus = 0;
   let confirmedFor = null; // modo local: quem confirmou a passagem do aparelho
+  let missionSeen = {}; // jogador -> alvo perdido já avisado
+  let beganKey = null; // modo local: turno cujo relógio já foi iniciado
+  let missingRoom = null; // código da sala cujo anfitrião não foi encontrado
+  let overView = null;
   let turnKey = null;
   let phaseKey = null;
   let autoCardsKey = null;
@@ -113,9 +118,10 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       if (!own || !own.code || Date.now() - (own.ts || 0) > RESUME_MAX_AGE) own = null;
     } catch { own = null; }
     if (own && own.isHost && net.savedHostGame) own = null; // o net já disse que não há partida salva
-    if (own) return own;
+    const visible = (r) => (r.code === store.get(K_HIDE) ? null : { ...r, missing: r.code === missingRoom });
+    if (own) return own.isHost ? own : visible(own);
     const guest = safe(() => net.lastRoom && net.lastRoom(), null);
-    if (guest && guest.code) return { code: guest.code, isHost: false, name: guest.name || name };
+    if (guest && guest.code) return visible({ code: guest.code, isHost: false, name: guest.name || name });
     return null;
   }
 
@@ -142,6 +148,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       onLocal: (n) => { if (n) saveName(n); showLocalSetup(false); },
       onBots: (n) => { if (n) saveName(n); showLocalSetup(true); },
       onResume: resumeRoom,
+      onDismissResume: (r) => store.set(K_HIDE, r.code),
     });
   }
 
@@ -213,8 +220,10 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
         store.set(K_LAST, null);
         safe(() => net.clearLastRoom && net.clearLastRoom());
       }
+      const missing = !r.isHost && e && e.code === 'peer-unavailable';
+      if (missing) missingRoom = r.code;
       showHome();
-      ui.toast(errMsg(e, 'Essa sala não está mais disponível.'), 'error');
+      ui.toast(missing ? `O anfitrião da sala ${r.code} não foi encontrado. Seu lugar continua guardado.` : errMsg(e, 'Essa sala não está mais disponível.'), 'error', missing ? 4200 : undefined);
     }
   }
 
@@ -226,6 +235,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     lastRoll = null;
     tradeBonus = 0;
     confirmedFor = null;
+    missionSeen = {};
+    beganKey = null;
     turnKey = null;
     phaseKey = null;
     autoCardsKey = null;
@@ -254,7 +265,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     status = k === 'online' ? (s.status || 'online') : null;
     resetGameState();
     if (typeof s.setFast === 'function') s.setFast(fast);
-    s.on('lobby', () => { if (session === s && screen === 'lobby') updateLobby(); });
+    s.on('lobby', () => { if (session !== s) return; if (screen === 'lobby') updateLobby(); else if (screen === 'over' && overView) overView.updateNext(s.lobby); });
     s.on('state', (st, events) => { if (session === s) onState(st, events || []); });
     s.on('error', (msg) => {
       if (session !== s) return;
@@ -284,6 +295,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
 
   function enterOnline(s, n) {
     s.__name = n;
+    missingRoom = null;
+    if (store.get(K_HIDE) === s.code) store.set(K_HIDE, null);
     attach(s, 'online');
     rememberRoom();
     if (s.state) onState(s.state, []);
@@ -520,9 +533,10 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       // Fim da partida: a sala não precisa mais ser oferecida na tela inicial.
       if (over) { if (roomSaved) { roomSaved = false; store.set(K_LAST, null); } } else if (!roomSaved) rememberRoom();
     }
-    // Nova partida nesta sala: sai da tela de fim e começa do zero.
-    if (screen === 'over' && !over) resetPlayState();
-    if (screen !== 'game' && !(screen === 'over' && over)) {
+    // Outra partida nesta sala (também para quem perdeu o fim da anterior): começa do zero.
+    const another = !!shown && (st.mapId !== shown.mapId || (st.seq ?? 0) < (shown.seq ?? 0) || (screen === 'over' && !over));
+    if (another) resetPlayState();
+    if (another || (screen !== 'game' && !(screen === 'over' && over))) {
       const info = getMap(st.mapId);
       let geo = null;
       try { geo = await info.loadGeo(); } catch (e) { console.error('[main] desenho do mapa', e); }
@@ -550,6 +564,11 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     const colorOf = (id) => playerColor(st, id);
     if (rolls.length && fx && before && screen === 'game') {
       await game.openBoard(lastRoll, canAct(before) ? null : rollTitle());
+      // Batalha dos outros: se está fora da vista (a pessoa ampliou o mapa), o mapa vai até ela.
+      const rush = backlog > 1;
+      if (!canAct(before) && map && map.reveal) safe(() => map.reveal([lastRoll.from, lastRoll.to], rush ? 0 : undefined));
+      if (!rush && map && map.settled) await map.settled();
+      if (!session || g !== gen) return;
       await fx.battle(events, {
         board: game.board,
         colorOf,
@@ -612,6 +631,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     ui.closeSheet();
     destroyGame();
     game = ui.createGameScreen(root, {
+      viewBox: geo && geo.VIEWBOX,
       onReconnect: canReconnect() ? reconnectNow : null,
       onCards: openCards,
       onMission: openMission,
@@ -664,6 +684,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       lastRoll = null;
       tradeBonus = 0;
       dice = 3;
+      if (map && map.undoFit) safe(() => map.undoFit()); // o zoom automático era só da vez que acabou
       if (game) game.newTurn();
     }
     const pk = `${tk}:${st.turn.phase}`;
@@ -705,10 +726,12 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     const mine = canAct(st);
 
     // passagem de aparelho (modo local com mais de uma pessoa)
+    // (um só humano vivo e já com o aparelho na mão: sem passagem)
     const needHandoff = kind === 'local' && humans(st).length > 1 && !cur.isBot && cur.alive !== false && confirmedFor !== cur.id && !isOver(st);
     if (needHandoff) {
       if (!game.handoffVisible || game.handoffFor !== cur.id) {
         ui.closeSheet();
+        ui.clearToasts(); // nenhum aviso particular passa junto com o aparelho
         game.handoffFor = cur.id;
         game.showHandoff({
           name: cur.name,
@@ -719,7 +742,6 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
             game.handoffFor = null;
             game.hideHandoff();
             sound.play('turn');
-            if (session.beginTurn) session.beginTurn(); // o relógio só anda a partir daqui
             if (shown) renderGame(shown);
           },
         });
@@ -727,6 +749,11 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     } else if (game.handoffVisible) {
       game.handoffFor = null;
       game.hideHandoff();
+    }
+    // O relógio só anda daqui em diante: depois da passagem ou, sem ela, assim que a vez chega.
+    if (kind === 'local' && mine && beganKey !== turnKey) {
+      beganKey = turnKey;
+      if (session.beginTurn) session.beginTurn();
     }
 
     const turnName = kind === 'online' && cur.id === me ? 'Sua vez' : cur.name;
@@ -739,6 +766,12 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
 
     const hand = me ? handOf(st, me) : [];
     const meP = me ? playerById(st, me) : null;
+    // O alvo foi eliminado por outro: avisa só o dono (no mesmo aparelho, quando ele o tiver na mão).
+    const lost = meP && meP.mission && meP.mission.lostTarget;
+    if (lost && missionSeen[me] !== lost && !isOver(st)) {
+      missionSeen[me] = lost;
+      ui.toast(`Seu alvo, ${lost}, foi eliminado por outro jogador. Novo objetivo: ${meP.mission.text}`, 'event', 7000);
+    }
     game.setButtons({
       cards: hand.length,
       showCards: !!me,
@@ -814,7 +847,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
         m.to = terrView(st, sel.to);
         m.maxDice = Math.max(1, Math.min(3, m.from.armies - 1));
         m.dice = Math.min(dice, m.maxDice);
-        m.chance = safe(() => engine.conquerChance(m.from.armies, m.to.armies), 0);
+        m.chance = safe(() => engine.conquerChance(m.from.armies, m.to.armies, m.dice), 0);
         const fresh = lastRoll && !rollStale && lastRoll.from === sel.from && lastRoll.to === sel.to;
         m.board = fresh ? { roll: lastRoll } : { a: m.dice, d: Math.min(3, m.to.armies) };
       }
@@ -937,7 +970,6 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
 
   function doAttack(n, blitz) {
     if (!sel.from || !sel.to) return;
-    dice = n;
     // Um toque num botão pode ter acabado de pular a animação: respeita os exércitos de agora.
     const max = Math.max(1, Math.min(3, (shown.armies[sel.from] ?? 2) - 1));
     send({ type: 'attack', from: sel.from, to: sel.to, dice: Math.min(n, max), blitz: !!blitz });
@@ -986,7 +1018,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     const me = st && viewerId(st);
     const p = me && playerById(st, me);
     if (!p || !p.mission) return;
-    openSheet(ui.missionSheet({ text: p.mission.text, mode: st.mode }));
+    openSheet(ui.missionSheet({ text: p.mission.text, mode: st.mode, lostTarget: p.mission.lostTarget }));
   }
 
   function openLog() {
@@ -1067,12 +1099,10 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       .sort((a, b) => b.count - a.count);
 
     let onAgain = null;
-    let againNote = null;
     if (kind === 'local') onAgain = () => startLocal(localCfg);
     else if (session?.isHost) onAgain = () => act(() => session.start());
-    else againNote = 'O anfitrião pode começar outra partida nesta sala. Fique nesta tela para entrar nela.';
 
-    ui.renderOver(root, {
+    overView = ui.renderOver(root, {
       winner: { name: winner.name, color: colorHex(winner.color, wi) },
       isMe: !!me && winner.id === me,
       missionText,
@@ -1082,9 +1112,16 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       total: mapInfo.data.TERRITORIES.length,
       onAgain,
       againLabel: kind === 'online' ? 'Nova partida nesta sala' : 'Jogar de novo',
-      againNote,
+      next: kind !== 'online' ? null : {
+        canChange: !!session?.isHost,
+        maps: MAPS,
+        onMap: (id) => act(() => session.setMap(id)),
+        onLimit: (n) => act(() => session.setTurnLimit(n)),
+        onMode: (m) => act(() => session.setMode(m)),
+      },
       onHome: leave,
     });
+    overView.updateNext(session?.lobby);
     if (!reducedMotion()) confetti(root.querySelector('.screen-over'), [colorHex(winner.color, wi), '#0c6b73', '#e0a21b', '#15181d']);
   }
 

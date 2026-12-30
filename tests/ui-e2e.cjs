@@ -123,7 +123,7 @@ async function hostFlow(browser, base, dev, tag) {
   await shot(page, `${tag}-04-rodada-1`);
   let s = await st(page);
   const mine = Object.keys(s.owner).filter((t) => s.owner[t] === 'p1');
-  check(s.turn.round === 1 && s.turn.toPlace === Math.floor(mine.length / 2), 'rodada 1 já é de reforço (metade dos territórios)');
+  check(s.turn.round === 1 && s.turn.free === Math.floor(mine.length / 2), 'rodada 1 já é de reforço (metade dos territórios)');
   const before = s.turn.toPlace;
   await tapTerr(page, mine[0]);
   await waitFor(page, (n) => window.__app.state.turn.toPlace === n - 1, before);
@@ -425,6 +425,319 @@ async function landscape(browser, base) {
   await ctx.close();
 }
 
+// Dois ou mais toques no mesmo ponto da tela, como um dedo apressado (sem esperar o botão mudar).
+async function mash(page, sel, times, gap) {
+  const b = await page.locator(sel).boundingBox();
+  for (let i = 0; i < times; i++) {
+    if (i) await page.waitForTimeout(gap);
+    await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
+  }
+}
+const phase = (page) => page.evaluate(() => { const s = window.__app.state; return `${s.players[s.turn.idx].id}:${s.turn.phase}`; });
+const patch = (page, o) => page.evaluate((x) => window.__app.session.__patch((f) => {
+  Object.assign(f.owner, x.owner || {}); Object.assign(f.armies, x.armies || {}); Object.assign(f.turn, x.turn || {});
+}), o);
+
+async function doubleTap(browser, base, dev, tag) {
+  console.log(`\n== ${tag}: toque duplo e foco`);
+  const { ctx, page } = await newPage(browser, base, dev);
+  await page.goto(`${base}/tests/ui-preview.html`);
+  await page.fill('#home-name', 'Marina');
+  await page.click('#btn-bots');
+  await page.click('#btn-local-start');
+  await page.waitForSelector('.panel-place');
+  await page.evaluate(() => { window.__STUB_DELAY = 1e6; });
+  const attack = { round: 2, phase: 'attack', free: 0, regional: {}, toPlace: 0, pending: null, idx: 0 };
+  await patch(page, { owner: { colombia: 'p1', venezuela: 'p2', peru: 'p1', equador: 'p2' }, armies: { colombia: 40, venezuela: 1, peru: 5 }, turn: attack });
+
+  // Atacar repetido: conquista e o toque seguinte cai onde nasce o "1"
+  await tapTerr(page, 'colombia');
+  await tapTerr(page, 'venezuela');
+  await page.waitForSelector('#btn-attack');
+  for (let i = 0; i < 40 && (await phase(page)) === 'p1:attack'; i++) {
+    if (await page.locator('#btn-attack').count()) await mash(page, '#btn-attack', 1); else break;
+    await page.waitForTimeout(120);
+  }
+  await waitFor(page, () => window.__app.state.turn.phase === 'occupy');
+  await page.waitForSelector('#btn-occupy-1');
+  await page.evaluate(() => window.__app.session.__patch(() => {}));
+  check(await page.locator('#btn-occupy-1[aria-disabled="true"], #btn-occupy-1').count() === 1, 'ocupação aberta');
+  await patch(page, { owner: { venezuela: 'p2' }, armies: { colombia: 40, venezuela: 1 }, turn: attack });
+  if (!(await page.locator('#btn-attack').count())) { await page.evaluate(() => window.__app.selection.from) || await tapTerr(page, 'colombia'); await tapTerr(page, 'venezuela'); }
+  await page.waitForSelector('#btn-attack');
+  // conquista de uma vez, com três toques seguidos no botão que some
+  const at = await page.locator('#btn-attack').boundingBox();
+  const spot = [at.x + at.width / 2, at.y + at.height / 2];
+  await page.click('#btn-blitz');
+  await page.waitForSelector('#btn-occupy-1');
+  for (const wait of [30, 180, 180]) { await page.waitForTimeout(wait); await page.mouse.click(...spot); }
+  await page.waitForTimeout(50);
+  check((await phase(page)) === 'p1:occupy', 'Atacar repetido não escolhe a ocupação');
+  await page.click('#btn-occupy-2');
+  await waitFor(page, () => window.__app.state.turn.phase === 'attack');
+  check((await st(page)).armies.venezuela === 2, 'depois da trava a escolha vale');
+
+  // Encerrar ataques duas vezes
+  await page.waitForTimeout(600);
+  const endA = await page.locator('#btn-end-attack').boundingBox();
+  await mash(page, '#btn-end-attack', 2, 90);
+  await page.waitForTimeout(700);
+  check((await phase(page)) === 'p1:move', 'Encerrar duas vezes não termina o turno');
+  const overlap = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+  check(!overlap(endA, await page.locator('#btn-end-turn').boundingBox()), 'Encerrar turno longe de Encerrar ataques');
+  await shot(page, `${tag}-50-movimento`);
+
+  // Mover duas vezes
+  await tapTerr(page, 'colombia');
+  await tapTerr(page, 'peru');
+  await page.waitForSelector('#btn-move:not([disabled])');
+  await page.waitForTimeout(600);
+  await shot(page, `${tag}-51-mover`);
+  const mv = await page.locator('#btn-move').boundingBox();
+  await mash(page, '#btn-move', 3, 100);
+  await page.waitForTimeout(100);
+  check((await phase(page)) === 'p1:move' && (await st(page)).turn.arrived.peru > 0, 'Mover repetido move uma vez e não termina o turno');
+  check(!overlap(mv, await page.locator('#btn-end-turn').boundingBox()), 'Encerrar turno longe de Mover');
+
+  // Atacar sem trava: três toques, três rolagens
+  await patch(page, { armies: { colombia: 40, equador: 30 }, turn: { ...attack, arrived: {} } });
+  await page.waitForTimeout(100);
+  await tapTerr(page, 'colombia');
+  await tapTerr(page, 'equador');
+  await page.waitForSelector('#btn-attack');
+  const rolls = () => page.evaluate(() => { const f = window.__app.session.__full(); return f.armies.colombia + f.armies.equador; });
+  const sum = await rolls();
+  await mash(page, '#btn-attack', 3, 110);
+  check(sum - (await rolls()) === 9, 'três toques em Atacar valem três ataques');
+  await page.waitForTimeout(900);
+
+  // chance pelo número de dados e foco devolvido ao botão refeito
+  const odds = async () => (await page.textContent('#odds')).trim();
+  const three = await odds();
+  await page.click('.dice-pick .seg[data-value="1"]');
+  check((await odds()) !== three, `chance muda com os dados (${three} e ${await odds()})`);
+  await page.focus('.dice-pick .seg[data-value="2"]');
+  await page.keyboard.press('Enter');
+  check(await page.evaluate(() => document.activeElement.dataset.value) === '2', 'foco volta ao dado escolhido');
+  await page.focus('#btn-attack');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#roll[data-state="done"]');
+  await page.waitForTimeout(500);
+  check(await page.evaluate(() => document.activeElement.id) === 'btn-attack', 'foco volta a Atacar');
+  await page.focus('#btn-end-attack');
+  await page.waitForTimeout(500);
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(100);
+  check(await page.evaluate(() => document.activeElement.id) === 'panel' && (await phase(page)) === 'p1:move', 'sem equivalente o foco fica no painel');
+
+  // folha aberta: fundo inerte; ao fechar, o foco volta
+  await page.focus('#btn-menu');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.sheet-menu');
+  check(await page.evaluate(() => document.getElementById('app').inert), 'fundo inerte com a folha aberta');
+  for (let i = 0; i < 12; i++) await page.keyboard.press('Tab');
+  check(await page.evaluate(() => !document.getElementById('app').contains(document.activeElement)), 'Tab não alcança o fundo');
+  await page.keyboard.press('Escape');
+  check(await page.evaluate(() => !document.getElementById('app').inert && document.activeElement.id === 'btn-menu'), 'ao fechar o fundo volta e o foco também');
+
+  // alvo eliminado por outro: aviso e explicação no objetivo
+  await page.evaluate(() => window.__app.session.__patch((f) => { f.players.find((p) => p.id === 'p1').mission = { id: 'terr', type: 'count', count: 17, text: 'Ter 17 territórios.', lostTarget: 'Computador 2' }; }));
+  await page.waitForSelector('.toast:has-text("Seu alvo, Computador 2")');
+  await page.waitForTimeout(100);
+  await page.evaluate(() => window.__app.session.__patch(() => {}));
+  check(await page.locator('.toast:has-text("Seu alvo")').count() === 1, 'aviso do objetivo aparece uma vez');
+  await page.click('#btn-mission');
+  await page.waitForSelector('#mission-changed');
+  await shot(page, `${tag}-52-objetivo-trocado`);
+  await ctx.close();
+}
+
+async function lastHuman(browser, base, dev) {
+  console.log('\n== mesmo aparelho: um humano vivo, relógio e segredo');
+  const { ctx, page } = await newPage(browser, base, dev);
+  await page.goto(`${base}/tests/ui-preview.html`);
+  await page.click('#btn-local');
+  const inputs = page.locator('.players-edit input');
+  await inputs.nth(0).fill('Lia');
+  await inputs.nth(1).fill('Rafael');
+  await page.click('.stepper .stepper-btn:last-child');
+  await page.click('.segmented .seg:has-text("60 s")');
+  await page.click('#btn-local-start');
+  await page.waitForSelector('#btn-handoff');
+  check(await page.evaluate(() => [...document.querySelectorAll('.screen-game > *')].every((el) => el.inert === !el.classList.contains('handoff'))), 'passagem: o resto da tela fica inerte');
+  await page.click('#btn-handoff');
+  await page.waitForSelector('.panel-place');
+  check(await page.evaluate(() => [...document.querySelectorAll('.screen-game > *')].every((el) => !el.inert)), 'depois da passagem tudo volta');
+  // o alvo do Rafael caiu: a Lia não vê nada
+  await page.evaluate(() => window.__app.session.__patch((f) => { f.players.find((p) => p.id === 'p2').mission = { id: 'terr', type: 'count', count: 17, text: 'Ter 17 territórios.', lostTarget: 'Computador 1' }; }));
+  await page.waitForTimeout(200);
+  check(await page.locator('.toast:has-text("alvo")').count() === 0, 'os outros não ficam sabendo');
+  await page.evaluate(() => window.__app.session.__patch((f) => { f.turn.idx = 1; }));
+  await page.waitForSelector('#btn-handoff');
+  check(await page.locator('.toast:has-text("alvo")').count() === 0, 'nada aparece antes da passagem');
+  await page.click('#btn-handoff');
+  await page.waitForSelector('.toast:has-text("Seu alvo, Computador 1")');
+  check(true, 'o dono é avisado quando está com o aparelho');
+  // Lia é eliminada; o Rafael joga sozinho contra o computador, sem passagem
+  const began = await page.evaluate(() => window.__app.session.__began);
+  await page.evaluate(() => {
+    window.__STUB_DELAY = 1e6;
+    window.__app.session.__patch((f) => { const p = f.players.find((x) => x.id === 'p1'); p.alive = false; for (const t in f.owner) if (f.owner[t] === 'p1') f.owner[t] = 'p2'; f.turn.idx = 2; });
+  });
+  await page.waitForSelector('.panel-wait');
+  await page.evaluate(() => window.__app.session.__patch((f) => { f.turn.idx = 1; f.turn.round = 3; }));
+  await page.waitForSelector('.panel-place, .panel-attack, .panel-move');
+  check(await page.locator('#btn-handoff').count() === 0 && (await page.evaluate(() => window.__app.session.__began)) === began + 1, 'sem passagem o relógio começa sozinho a cada turno');
+  await ctx.close();
+}
+
+async function nextMatch(browser, base, dev, tag) {
+  console.log(`\n== ${tag}: próxima partida na mesma sala e cartão da sala`);
+  const { ctx, page } = await newPage(browser, base, dev);
+  await page.goto(`${base}/tests/ui-preview.html`);
+  await page.fill('#home-name', 'Marina');
+  await page.click('#btn-create');
+  await page.waitForSelector('.lobby-players li:nth-child(2)');
+  await page.click('#btn-start');
+  await page.waitForSelector('.screen-game');
+  await page.evaluate(() => window.__app.session.__patch((f) => { f.turn.phase = 'over'; f.winner = 'p1'; }));
+  await page.waitForSelector('.screen-over');
+  await shot(page, `${tag}-60-fim-anfitriao`);
+  await page.click('#next-summary');
+  await page.click('#map-picker [data-map="mundo"]');
+  await page.click('.next-match .seg:has-text("60 s")');
+  await page.click('.next-match .seg:has-text("Domina")');
+  check(/Mundo, 60 segundos por turno, modo Dominação/.test(await page.textContent('#next-match')), 'resumo da próxima partida');
+  await shot(page, `${tag}-61-fim-opcoes`);
+  await page.click('#btn-again');
+  await page.waitForSelector('.screen-game');
+  await waitFor(page, () => window.__app.state && window.__app.state.mapId === 'mundo');
+  check(await page.locator('[data-terr]').count() === 40, 'a partida nova usa o mapa escolhido');
+  await ctx.close();
+
+  // convidado que perdeu o fim da partida: recebe direto o estado de outra, em outro mapa
+  const g = await newPage(browser, base, dev);
+  await g.page.goto(`${base}/tests/ui-preview.html#sala-abcde`);
+  await g.page.fill('#join-name', 'Caio');
+  await g.page.click('#btn-join-submit');
+  await g.page.waitForSelector('.screen-lobby');
+  await g.page.evaluate(() => { window.__STUB_DELAY = 1e6; window.__app.session.__start(); });
+  await g.page.waitForSelector('.screen-game');
+  await g.page.evaluate(() => { window.__app.session.setMap('brasil'); window.__app.session.__start(); });
+  await waitFor(g.page, () => window.__app.state && window.__app.state.mapId === 'brasil');
+  check(await g.page.locator('[data-terr]').count() === 27 && await g.page.locator('[data-terr="colombia"]').count() === 0, 'convidado que perdeu o fim troca de mapa');
+  await g.page.evaluate(() => window.__app.session.__patch((f) => { f.turn.phase = 'over'; f.winner = 'p1'; }));
+  await g.page.waitForSelector('.screen-over');
+  await g.page.evaluate(() => window.__app.session.setMap('corpo'));
+  check(/Corpo/.test(await g.page.textContent('#next-match')) && await g.page.locator('#next-summary').count() === 0, 'convidado vê a escolha, sem poder mudar');
+  await g.ctx.close();
+
+  // sala que não existe mais
+  const r = await newPage(browser, base, dev);
+  await r.page.goto(`${base}/tests/ui-preview.html`);
+  await r.page.evaluate(() => localStorage.setItem('conquista.ultimaSala', JSON.stringify({ code: 'ZZZZZ', isHost: false, name: 'Caio', ts: Date.now() })));
+  await r.page.reload();
+  await r.page.click('#btn-resume');
+  await r.page.waitForSelector('.resume-desc:has-text("não foi encontrado")');
+  check(true, 'anfitrião fora do ar: o cartão continua e explica');
+  await shot(r.page, `${tag}-62-cartao-da-sala`);
+  await r.page.click('#btn-resume-dismiss');
+  check(await r.page.locator('#resume-card').count() === 0, 'cartão dispensado');
+  await r.page.reload();
+  await r.page.waitForSelector('.screen-home');
+  check(await r.page.locator('#resume-card').count() === 0 && await r.page.evaluate(() => !!localStorage.getItem('conquista.ultimaSala')), 'continua dispensado, com o lugar guardado');
+  await r.ctx.close();
+}
+
+// Mapa real, rede falsa: zoom automático que se desfaz e batalha alheia à vista.
+async function autoZoom(browser, base, dev) {
+  console.log('\n== iphone: zoom automático no Mundo');
+  const { ctx, page } = await newPage(browser, base, dev);
+  await page.goto(`${base}/tests/ui-preview.html?real=map`);
+  await page.fill('#home-name', 'Marina');
+  await page.click('#btn-bots');
+  await page.click('[data-map="mundo"]');
+  await page.click('#btn-local-start');
+  await page.waitForSelector('.panel-place');
+  await page.evaluate(() => { window.__STUB_DELAY = 1e6; });
+  const zoom = () => page.evaluate(() => Number(document.querySelector('.cm-map').dataset.zoom));
+  const plan = await page.evaluate(async () => {
+    const { getMap } = await import('../js/maps/index.js');
+    const T = getMap('mundo').data.TERRITORIES;
+    const a = T[0];
+    const far = T.at(-1);
+    window.__app.session.__patch((f) => {
+      f.owner[a.id] = 'p1'; f.armies[a.id] = 9; f.owner[a.adj[0]] = 'p2';
+      f.owner[far.id] = 'p2'; f.armies[far.id] = 30; f.owner[far.adj[0]] = 'p1'; f.armies[far.adj[0]] = 30;
+      Object.assign(f.turn, { idx: 0, round: 2, phase: 'attack', free: 0, regional: {}, toPlace: 0 });
+    });
+    return { a: a.id, far: far.id, foe: far.adj[0] };
+  });
+  await page.waitForSelector('.panel-attack');
+  await page.waitForTimeout(300);
+  const tapReal = async (id) => { const b = await page.locator(`.cm-badge[data-terr="${id}"] .cm-badge-ring`).boundingBox(); await page.touchscreen.tap(b.x + b.width / 2, b.y + b.height / 2); };
+  const turn = (idx) => page.evaluate((i) => window.__app.session.__patch((f) => { f.turn.idx = i; f.turn.round += 1; }), idx);
+  const inView = (ids) => page.evaluate((list) => {
+    const top = document.querySelector('.hud-top').getBoundingClientRect().bottom;
+    const bottom = document.getElementById('panel').getBoundingClientRect().top;
+    return list.every((t) => { const r = document.querySelector(`.cm-badge[data-terr="${t}"] .cm-badge-ring`).getBoundingClientRect(); const x = r.x + r.width / 2; const y = r.y + r.height / 2; return x > 0 && x < innerWidth && y > top && y < bottom; });
+  }, ids);
+  check(await zoom() === 1, 'começa com o mapa inteiro');
+  await tapReal(plan.a);
+  await page.waitForTimeout(500);
+  check(await zoom() > 1.15, `aproxima ao escolher a origem (${await zoom()})`);
+  await turn(1);
+  await page.waitForTimeout(500);
+  check(await zoom() === 1, 'volta à vista anterior na troca de vez');
+
+  // zoom da própria pessoa fica
+  await turn(0);
+  await page.waitForTimeout(200);
+  const box = await page.locator(`.cm-badge[data-terr="${plan.a}"] .cm-badge-ring`).boundingBox();
+  const wheel = (dy) => page.evaluate(([x, y, d]) => document.querySelector('.cm-map').dispatchEvent(new WheelEvent('wheel', { clientX: x, clientY: y, deltaY: d, bubbles: true, cancelable: true })), [box.x, box.y, dy]);
+  await wheel(-600);
+  const own = await zoom();
+  await turn(1);
+  await page.waitForTimeout(500);
+  check(own > 2 && await zoom() === own, `zoom da pessoa não é desfeito (${own})`);
+  check(!(await inView([plan.far, plan.foe])), 'a batalha alheia começaria fora da vista');
+  // batalha do computador do outro lado do mapa
+  await page.evaluate(({ far, foe }) => window.__app.session.__push([{ type: 'roll', from: far, to: foe, a: [6, 5, 2], d: [4, 3, 3], lossA: 1, lossD: 2 }]), plan);
+  await page.waitForSelector('#roll[data-state="rolling"]');
+  check(await inView([plan.far, plan.foe]), 'batalha alheia à vista quando os dados rolam');
+  await page.screenshot({ path: path.join(SHOTS, 'iphone-70-batalha-alheia.png') });
+  await ctx.close();
+}
+
+// Mapa no PC: em pé no centro da tela; o Mundo usa o espaço ao lado do painel.
+async function pcCenter(browser, base, dev) {
+  console.log('\n== pc: posição do mapa');
+  for (const id of ['americas', 'corpo', 'brasil', 'mundo']) {
+    const { ctx, page } = await newPage(browser, base, dev);
+    await page.goto(`${base}/tests/ui-preview.html?real=map`);
+    await page.fill('#home-name', 'Marina');
+    await page.click('#btn-bots');
+    await page.click(`[data-map="${id}"]`);
+    await page.click('#btn-local-start');
+    await page.waitForSelector('.panel-place');
+    // o painel muda de altura e as margens são recalculadas: a posição não pode mudar
+    await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+    await page.waitForTimeout(400);
+    const m = await page.evaluate(async (map) => {
+      const { getMap } = await import('../js/maps/index.js');
+      const [x, y, w, h] = (await getMap(map).loadGeo()).VIEWBOX.split(/\s+/).map(Number);
+      const t = document.querySelector('.cm-view').getScreenCTM();
+      return { left: x * t.a + t.e, right: (x + w) * t.a + t.e, height: h * t.d, vw: innerWidth, panel: document.getElementById('panel').getBoundingClientRect().right };
+    }, id);
+    const mid = (m.left + m.right) / 2;
+    if (id === 'americas' || id === 'corpo') check(Math.abs(mid - m.vw / 2) < 2, `${id}: centro em ${mid.toFixed(0)} de ${m.vw}`);
+    else check(m.left >= m.panel - 1 && m.right - m.left > (id === 'mundo' ? 900 : 650), `${id}: grande ao lado do painel (${(m.right - m.left).toFixed(0)} px)`);
+    await page.screenshot({ path: path.join(SHOTS, `pc-71-centro-${id}.png`) });
+    await ctx.close();
+  }
+}
+
 (async () => {
   const { srv, base } = await serve();
   const browser = await chromium.launch();
@@ -440,6 +753,12 @@ async function landscape(browser, base) {
     'pc-anfitriao': () => hostFlow(browser, base, pc, 'pc'),
     'pc-convidado': () => guestFlow(browser, base, pc, 'pc'),
     paisagem: () => landscape(browser, base),
+    'iphone-toque-duplo': () => doubleTap(browser, base, iphone, 'iphone'),
+    'pc-toque-duplo': () => doubleTap(browser, base, pc, 'pc'),
+    'um-humano': () => lastHuman(browser, base, iphone),
+    'proxima-partida': () => nextMatch(browser, base, iphone, 'iphone'),
+    'zoom-automatico': () => autoZoom(browser, base, iphone),
+    'centro-pc': () => pcCenter(browser, base, pc),
   };
   const only = (process.env.SO || '').split(',').filter(Boolean);
   for (const [name, flow] of Object.entries(flows)) {

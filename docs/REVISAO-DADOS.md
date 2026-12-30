@@ -1,3 +1,5 @@
+> **Documento da versão 1, mantido como histórico.** Onde houver diferença, vale a [SPEC-V2.md](SPEC-V2.md).
+
 # Revisão de dados
 
 Testes novos em `tests/data-review.test.mjs`. Rodar com `node --test` na raiz (37 testes, cerca de 5 s).

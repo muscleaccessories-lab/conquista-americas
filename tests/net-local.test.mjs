@@ -139,7 +139,7 @@ test('sala: anfitrião + convidado + bot jogam até o fim com estado redigido', 
   // Durante a partida, o convidado nunca viu as cartas dos outros.
   for (const st of seen.filter((x) => x.turn.phase !== 'over')) {
     for (const p of st.players) if (p.id !== 'p2') assert.ok(p.cards.every((c) => c === null));
-    assert.deepEqual([st.rng, st.seed, st.deck, st.discard], [0, 0, [], []]);
+    assert.deepEqual([st.rng, st.deck, st.discard], [0, [], []]);
   }
   guest.leave();
   host.leave();

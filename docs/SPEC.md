@@ -1,3 +1,5 @@
+> **Documento da versão 1, mantido como histórico.** Onde houver diferença, vale a [SPEC-V2.md](SPEC-V2.md).
+
 # Conquista das Américas — especificação v1
 
 Jogo ORIGINAL de conquista de territórios (gênero "war game de tabuleiro"), multiplayer pelo navegador do iPhone/iPad.

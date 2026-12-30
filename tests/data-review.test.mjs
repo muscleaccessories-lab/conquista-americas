@@ -1,7 +1,7 @@
 // Revisão de dados (node --test): mapa x geometria, nomes, dados, equilíbrio e invariantes do estado.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createGame, applyAction, botAction, missionNumbers, lossOdds, conquerChance } from '../js/engine.js';
+import { createGame, applyAction, botAction, missionNumbers, lossOdds, conquerChance, makeRng } from '../js/engine.js';
 import { MAPS, getMap } from '../js/maps/index.js';
 
 const americas = getMap('americas');
@@ -167,7 +167,7 @@ test('dados: o engine resolve cada rolagem pela SPEC e a distribuição empíric
     const exact = exactLosses(aDice, dDice);
     lossOdds(aDice, dDice).forEach((v, k) => assert.ok(Math.abs(v - exact[k]) < 1e-12, 'tabela do engine'));
     const seen = Array(exact.length).fill(0);
-    let rngState = 12345 + aDice * 10 + dDice;
+    let rngState = makeRng(12345 + aDice * 10 + dDice);
     for (let i = 0; i < N; i++) {
       s0.armies.colombia = 10;
       s0.armies.venezuela = dDice; // a defesa rola 1 dado por exército, até 3

@@ -58,6 +58,8 @@ function makeSession({ code, isHost, me, players, mode, mapId = 'americas', turn
       if (session.lobby.players.length < 2) { ev.emit('error', 'São precisos 2 jogadores.'); return false; }
       full = E.createGame({ players: session.lobby.players.map(({ id, name, isBot }) => ({ id, name, isBot })), mode: session.lobby.mode, mapId: session.lobby.mapId, seed: 11 });
       full.players.sort((a, b) => a.id.localeCompare(b.id)); // ordem fixa: o roteiro do teste começa por p1
+      const r = E.reinforcementsFor(full, full.players[0].id); // o reforço inicial era do primeiro sorteado
+      Object.assign(full.turn, { free: r.base, regional: Object.fromEntries(r.regions.map((g) => [g.id, g.bonus])), toPlace: r.total });
       deadline = null;
       push([]);
       return true;
@@ -123,7 +125,7 @@ export async function createHost({ name }) {
 
 export async function joinRoom(code, { name }) {
   await new Promise((r) => setTimeout(r, 300));
-  if (code === 'ZZZZZ') throw new Error('Sala não encontrada. Confira o código.');
+  if (code === 'ZZZZZ') throw Object.assign(new Error('Sala não encontrada. Confira o código.'), { code: 'peer-unavailable' });
   return makeSession({ code, isHost: false, me: 'p2', players: [{ id: 'p1', name: 'Bruno', isBot: false }, { id: 'p2', name, isBot: false }], mode: 'dominacao', autoIds: ['p1'] });
 }
 

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createGame, applyAction, redactFor, reinforcementsFor, attackTargets, moveTargets, movableFrom,
-  placeableAt, placeTargets, tradeValue, isTradeSet, tradeSets, bestTradeSet, botAction, missionNumbers, conquerChance,
+  placeableAt, placeTargets, tradeValue, isTradeSet, tradeSets, bestTradeSet, botAction, missionNumbers, conquerChance, makeRng,
 } from '../js/engine.js';
 import { PLAYER_COLORS } from '../js/constants.js';
 import { MAPS, getMap } from '../js/maps/index.js';
@@ -134,7 +134,7 @@ test('R6: até 3 dados de cada lado, pares do maior ao menor, empate da defesa',
     const a = 2 + (i % 6);
     const d = 1 + (i % 5);
     const s = midGame({ own: { colombia: 'p0' }, armies: { colombia: a, venezuela: d }, phase: 'attack' });
-    s.rng = i * 977;
+    s.rng = makeRng(i * 977);
     const dice = 1 + (i % Math.min(3, a - 1));
     const r = act(s, 'p0', attack('colombia', 'venezuela', { dice }));
     const roll = r.events[0];
@@ -161,7 +161,7 @@ test('R7: ocupação de 1 até os dados usados, com 1 na origem; quem entrou pod
   for (let seed = 1; seed < 400; seed++) {
     const a = 2 + (seed % 5);
     const s = midGame({ own: { colombia: 'p0' }, armies: { colombia: a, venezuela: 1 }, phase: 'attack' });
-    s.rng = seed;
+    s.rng = makeRng(seed);
     const r = act(s, 'p0', attack('colombia', 'venezuela'));
     if (r.state.owner.venezuela !== 'p0') continue;
     const dice = r.events[0].a.length;
@@ -190,7 +190,7 @@ test('R8: vários ataques; ataque contínuo vai até conquistar ou ficar com 1',
   let won = 0; let lost = 0;
   for (let seed = 1; seed <= 60; seed++) {
     const s = midGame({ own: { colombia: 'p0' }, armies: { colombia: 8, venezuela: 6 }, phase: 'attack' });
-    s.rng = seed * 31;
+    s.rng = makeRng(seed * 31);
     const r = act(s, 'p0', attack('colombia', 'venezuela', { blitz: true }));
     if (r.state.owner.venezuela === 'p0') won++;
     else { lost++; assert.equal(r.state.armies.colombia, 1); assert.equal(r.state.turn.phase, 'attack'); }
@@ -434,7 +434,7 @@ test('redactFor esconde baralho, descarte, sorteio, objetivos e cartas alheios',
   assert.equal(v.players[1].mission, null);
   assert.deepEqual(v.players[1].cards, [null, null]);
   assert.equal(v.players[2].mission, null);
-  assert.deepEqual([v.rng, v.seed, v.deck, v.discard], [0, 0, [], []]);
+  assert.deepEqual([v.rng, v.deck, v.discard], [0, [], []]);
   assert.ok(!JSON.stringify(v.players.slice(1)).includes('peru'));
   assert.notEqual(s.players[1].mission, null, 'não muta o original');
   const over = redactFor({ ...structuredClone(s), turn: { ...s.turn, phase: 'over' } }, 'p0');
@@ -524,7 +524,7 @@ test('chance de conquista: exata, confere com a simulação e é instantânea', 
     const N = 3000;
     for (let i = 0; i < N; i++) {
       const s = midGame({ own: { colombia: 'p0' }, armies: { colombia: a, venezuela: d }, phase: 'attack' });
-      s.rng = (i * 2654435761) >>> 0;
+      s.rng = makeRng(i);
       if (act(s, 'p0', attack('colombia', 'venezuela', { blitz: true })).state.owner.venezuela === 'p0') win++;
     }
     assert.ok(Math.abs(win / N - conquerChance(a, d)) < 0.035, `${a}x${d}: ${win / N} e ${conquerChance(a, d)}`);
@@ -532,4 +532,54 @@ test('chance de conquista: exata, confere com a simulação e é instantânea', 
   assert.ok(conquerChance(9, 3) > conquerChance(6, 3) && conquerChance(6, 3) > conquerChance(6, 5));
   const big = conquerChance(400, 400);
   assert.ok(big > 0 && big < 1);
+});
+
+test('RNG: 128 bits de estado, semente numérica ou de 4 palavras, uniforme e sem repetição', () => {
+  const words = [1, 2, 3, 4];
+  const a = createGame({ players: players(3), seed: words });
+  assert.deepEqual(a, createGame({ players: players(3), seed: words }));
+  assert.deepEqual(words, [1, 2, 3, 4], 'não altera a semente recebida');
+  assert.ok(a.rng.length === 4 && a.rng.every((w) => Number.isInteger(w) && w >= 0 && w < 2 ** 32));
+  assert.equal('seed' in a, false, 'a semente não fica no estado');
+  // Cada uma das 4 palavras muda a partida (nada é cortado em 32 bits).
+  const seen = new Set([[1, 2, 3, 4], [9, 2, 3, 4], [1, 9, 3, 4], [1, 2, 9, 4], [1, 2, 3, 9]].map((seed) => JSON.stringify(createGame({ players: players(3), seed }).owner)));
+  assert.equal(seen.size, 5);
+});
+
+test('chance: segue os dados escolhidos e, com pilhas enormes, erra menos de 2 pontos', () => {
+  assert.ok(Math.abs(conquerChance(598, 320) - 0.844) < 0.005, `${conquerChance(598, 320)}`);
+  assert.ok(Math.abs(conquerChance(598, 320, 3) - 0.8444) < 0.005);
+  for (const [a, d] of [[8, 3], [20, 10], [50, 9]]) {
+    assert.ok(conquerChance(a, d, 1) < conquerChance(a, d, 2) && conquerChance(a, d, 2) < conquerChance(a, d, 3), `${a}x${d}`);
+  }
+  assert.equal(conquerChance(2, 4, 1), conquerChance(2, 4, 3), 'com 2 exércitos só há 1 dado');
+  // Na fronteira da tabela a aproximação continua a curva exata, com 1, 2 e 3 dados.
+  for (const [dice, d] of [[1, 55], [2, 100], [3, 170]]) {
+    const step = conquerChance(301, d, dice) - conquerChance(300, d, dice);
+    assert.ok(Math.abs(step) < 0.02, `${dice} dados: salto de ${step}`);
+  }
+  assert.ok(conquerChance(5000, 10) > 0.999 && conquerChance(10, 5000) < 0.001);
+  // Atacar até o fim com 1 dado rola sempre 1 dado, e a frequência confere com o número mostrado.
+  let win = 0;
+  const N = 3000;
+  for (let i = 0; i < N; i++) {
+    const s = midGame({ own: { colombia: 'p0' }, armies: { colombia: 12, venezuela: 3 }, phase: 'attack' });
+    s.rng = makeRng(i);
+    const r = act(s, 'p0', attack('colombia', 'venezuela', { blitz: true, dice: 1 }));
+    assert.ok(r.events.filter((e) => e.type === 'roll').every((e) => e.a.length === 1));
+    if (r.state.owner.venezuela === 'p0') win++;
+  }
+  assert.ok(Math.abs(win / N - conquerChance(12, 3, 1)) < 0.035, `${win / N} e ${conquerChance(12, 3, 1)}`);
+});
+
+test('R13: quem perde o alvo para outro jogador é avisado só na própria missão', () => {
+  const s = midGame({ n: 3, own: Object.fromEntries(IDS.map((t) => [t, t === 'venezuela' ? 'p2' : t === 'colombia' ? 'p0' : 'p1'])), armies: { colombia: 90 }, phase: 'attack' });
+  s.players[1].mission = { id: 'elim', type: 'eliminate', text: 'Eliminar J2.', targetId: 'p2' };
+  const { state, events } = act(s, 'p0', attack('colombia', 'venezuela', { blitz: true }));
+  const name = s.players[2].name;
+  assert.equal(state.players[1].mission.lostTarget, name);
+  assert.equal(state.players[1].mission.type, 'count');
+  assert.equal(redactFor(state, 'p1').players[1].mission.lostTarget, name);
+  for (const other of ['p0', 'p2']) assert.equal(JSON.stringify(redactFor(state, other)).includes('lostTarget'), false);
+  assert.equal(JSON.stringify([events, state.log]).includes('lostTarget'), false);
 });

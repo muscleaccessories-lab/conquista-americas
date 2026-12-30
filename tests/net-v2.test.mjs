@@ -128,7 +128,7 @@ test('relógio: bots não têm prazo, e no mesmo aparelho ele só anda depois da
   } finally { mock.timers.reset(); }
 });
 
-test('salvo: versão antiga, mapa desconhecido ou lixo são descartados; o da v2 volta com mapa e tempo', async () => {
+test('salvo: versão antiga, sorteio antigo, mapa desconhecido ou lixo são descartados; o da v2 volta com mapa e tempo', async () => {
   const mem = fakeStorage();
   try {
     const base = { code: 'QWERT', players: [{ id: 'p1', name: 'Ana' }, { id: 'p2', name: 'B', isBot: true }], mode: 'objetivos', nextId: 3, savedAt: Date.now() };
@@ -137,7 +137,7 @@ test('salvo: versão antiga, mapa desconhecido ou lixo são descartados; o da v2
     assert.equal(v, STATE_VERSION);
     for (const bad of [
       { ...base, full: noVersion }, { ...base, v: 1, full }, { ...base, v: 2, full: noVersion },
-      { ...base, v: 2, full: { ...full, mapId: 'sumiu' } }, { v: 2 }, 'lixo', 7,
+      { ...base, v: 2, full: { ...full, mapId: 'sumiu' } }, { ...base, v: 2, full: { ...full, rng: 123456 } }, { v: 2 }, 'lixo', 7,
     ]) {
       mem.set(STORE_HOST, JSON.stringify(bad));
       assert.equal(savedHostGame(), null);
@@ -234,4 +234,97 @@ test('partidas completas em todos os mapas pela rede: nenhuma mensagem passa do 
 test('prefixo da sala mudou com a versão e os tempos são os da SPEC', () => {
   assert.equal(PEER_PREFIX, 'conquista-americas-v2-');
   assert.deepEqual(TURN_LIMITS, [0, 60, 90, 120]);
+});
+
+test('anfitrião em segundo plano: pausa longa dá 15 s de folga; pausa curta encerra na hora', () => {
+  const page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+  globalThis.document = page;
+  const show = (v) => { page.visibilityState = v; page.dispatchEvent(new Event('visibilitychange')); };
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  try {
+    const open = () => {
+      const s = createLocal({ names: ['Ana', 'Beto'], seed: 3, turnLimit: 60 });
+      s.beginTurn();
+      return s;
+    };
+    // O Safari para os temporizadores: só o relógio anda (setTime), e a página volta.
+    let s = open();
+    mock.timers.tick(50_000);
+    show('hidden');
+    mock.timers.setTime(Date.now() + 40_000);
+    show('visible');
+    assert.equal(s.state.turn.idx, 0, 'não perde a vez na volta');
+    assert.equal(s.state.turn.deadline, Date.now() + 15_000, 'folga avisada à interface');
+    mock.timers.tick(15_000);
+    assert.equal(s.state.turn.idx, 1, 'a folga também acaba');
+    s.leave();
+    // O temporizador atrasado dispara antes do aviso de que a página voltou.
+    s = open();
+    show('hidden');
+    mock.timers.tick(90_000);
+    assert.deepEqual([s.state.turn.idx, s.state.turn.deadline], [0, Date.now() + 15_000]);
+    show('visible');
+    mock.timers.tick(15_000);
+    assert.equal(s.state.turn.idx, 1);
+    s.leave();
+    // Com bastante tempo sobrando nada muda.
+    s = open();
+    const { deadline } = s.state.turn;
+    show('hidden');
+    mock.timers.tick(20_000);
+    show('visible');
+    assert.equal(s.state.turn.deadline, deadline);
+    // Pausa curta que passou do prazo: encerra.
+    mock.timers.tick(38_000);
+    show('hidden');
+    mock.timers.tick(3_000);
+    show('visible');
+    assert.equal(s.state.turn.idx, 1);
+    s.leave();
+  } finally { mock.timers.reset(); delete globalThis.document; }
+});
+
+test('entre partidas da mesma sala o anfitrião troca mapa, tempo e modo', async () => {
+  const net = memoryNetwork();
+  const host = await room(net, { limits: { msgsPerSec: 1e6 } });
+  const guest = await joinRoom(host.code, { name: 'Beto', transport: net });
+  await tick();
+  const errs = [];
+  host.on('error', (m) => errs.push(m));
+  const over = new Promise((resolve) => {
+    for (const sess of [host, guest]) {
+      sess.on('state', (st) => {
+        if (st.turn.phase === 'over') { if (sess === guest) resolve(); return; }
+        if (st.players[st.turn.idx].id === sess.me && host.lobby.mapId === 'americas') sess.send(botAction(st, sess.me));
+      });
+    }
+  });
+  host.start();
+  assert.equal(host.setMap('mundo'), false);
+  assert.equal(host.setMode('dominacao'), false);
+  assert.equal(host.setTurnLimit(60), false);
+  assert.deepEqual(errs, Array(3).fill('A partida já começou.'));
+  await over;
+  assert.equal(host.setMap('mundo'), true);
+  assert.equal(host.setTurnLimit(90), true);
+  assert.equal(host.setMode('dominacao'), true);
+  assert.equal(host.setMap('xx'), false);
+  await tick();
+  assert.deepEqual([guest.lobby.mapId, guest.lobby.turnLimit, guest.lobby.mode], ['mundo', 90, 'dominacao']);
+  host.start();
+  await tick();
+  assert.deepEqual([guest.state.mapId, guest.state.mode, guest.state.turn.phase], ['mundo', 'dominacao', 'reinforce']);
+  assert.ok(host.state.turn.deadline > Date.now() + 80_000);
+  guest.leave(); host.leave();
+});
+
+test('sorteio: a partida nasce com 128 bits de crypto e o estado guarda 4 palavras', () => {
+  const mem = fakeStorage();
+  const real = crypto.getRandomValues;
+  const asked = [];
+  crypto.getRandomValues = (a) => { asked.push(a.length); return real.call(crypto, a); };
+  try {
+    createLocal({ names: ['Ana'], bots: 1, botDelay: 1e6 }).leave();
+    assert.deepEqual(asked, [4]);
+  } finally { crypto.getRandomValues = real; mem.clear(); delete globalThis.localStorage; }
 });

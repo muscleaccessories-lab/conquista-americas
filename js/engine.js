@@ -1,4 +1,5 @@
 // Conquista das Américas — regras puras e determinísticas + bot (versão 2, docs/SPEC-V2.md).
+// `seed`: 4 inteiros de 32 bits (net.js) ou um número (testes).
 // Nenhuma função aqui usa Math.random, data/hora ou muta o estado recebido.
 // Tudo é genérico: o mapa vem de state.mapId (js/maps/index.js).
 
@@ -15,14 +16,37 @@ const mapOf = (state) => getMap(state.mapId);
 const terrsOf = (map) => map.data.TERRITORIES;
 const hasTerr = (map, id) => typeof id === 'string' && Object.hasOwn(map.terr, id);
 
-// ---------- RNG (mulberry32, estado guardado em state.rng) ----------
+// ---------- RNG (sfc32: 128 bits de estado, guardados em state.rng como 4 inteiros) ----------
+// 32 bits não bastam: a distribuição pública dos territórios permitiria testar todas as sementes
+// e descobrir objetivos, cartas e dados. O anfitrião semeia com 128 bits de crypto.
 
-function nextRandom(state) {
-  let t = (state.rng = (state.rng + 0x6d2b79f5) >>> 0);
-  t = Math.imul(t ^ (t >>> 15), t | 1);
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+const isWord = (n) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+export const validRng = (r) => Array.isArray(r) && r.length === 4 && r.every(isWord);
+
+// Aceita 4 inteiros de 32 bits (partida real) ou um número (testes determinísticos).
+export function makeRng(seed) {
+  let x = Number(seed) >>> 0;
+  const rng = validRng(seed) ? [...seed] : Array.from({ length: 4 }, () => { // espalha o número (splitmix32)
+    x = (x + 0x9e3779b9) >>> 0;
+    let z = Math.imul(x ^ (x >>> 16), 0x21f0aaad);
+    z = Math.imul(z ^ (z >>> 15), 0x735a2d97);
+    return (z ^ (z >>> 15)) >>> 0;
+  });
+  for (let i = 0; i < 15; i++) stepRng(rng);
+  return rng;
 }
+
+function stepRng(r) {
+  const [a, b, c, d] = r;
+  const out = (a + b + d) >>> 0;
+  r[0] = (b ^ (b >>> 9)) >>> 0;
+  r[1] = (c + (c << 3)) >>> 0;
+  r[2] = (((c << 21) | (c >>> 11)) + out) >>> 0;
+  r[3] = (d + 1) >>> 0;
+  return out;
+}
+
+const nextRandom = (state) => stepRng(state.rng) / 4294967296;
 
 function randInt(state, n) {
   return Math.floor(nextRandom(state) * n);
@@ -37,7 +61,7 @@ function shuffle(state, arr) {
   return a;
 }
 
-// ---------- Probabilidades dos dados (exatas, memorizadas) ----------
+// ---------- Probabilidades dos dados (memorizadas) ----------
 
 const lossCache = new Map();
 
@@ -76,33 +100,51 @@ export function lossOdds(a, d) {
   return odds;
 }
 
-const CHANCE_MAX = 300; // acima disso o resultado já não muda na prática
-const chanceRows = []; // chanceRows[a][d]
+const CHANCE_MAX = 300; // até aqui a conta é exata; acima, aproximação normal
+const chanceRows = [[], [], [], []]; // chanceRows[dados][a][d]
+// Correção do fim da batalha (menos dados de cada lado), ajustada contra a tabela exata até 1000:
+// o erro da aproximação fica abaixo de 0,6 ponto percentual.
+const END_SHIFT = [0, -1, -0.7, -0.1];
 
-// Chance exata de conquistar atacando até o fim: `a` exércitos na origem contra `d` na defesa.
-export function conquerChance(a, d) {
+// Chance de conquistar atacando até o fim com `dice` dados (menos quando a origem não tem para tanto):
+// `a` exércitos na origem contra `d` na defesa.
+export function conquerChance(a, d, dice = MAX_DICE) {
   if (d <= 0) return 1;
   if (a < 2) return 0;
-  const big = Math.max(a, d);
-  if (big > CHANCE_MAX) {
-    const f = CHANCE_MAX / big;
-    return conquerChance(Math.max(2, Math.round(a * f)), Math.max(1, Math.round(d * f)));
-  }
+  if (Math.max(a, d) > CHANCE_MAX) return approxChance(a, d, dice);
+  const rows = chanceRows[dice];
   for (let i = 2; i <= a; i++) {
-    const row = chanceRows[i] || (chanceRows[i] = [1]);
+    const row = rows[i] || (rows[i] = [1]);
     for (let j = row.length; j <= d; j++) {
-      const odds = lossOdds(Math.min(MAX_DICE, i - 1), Math.min(MAX_DICE, j));
+      const odds = lossOdds(Math.min(dice, i - 1), Math.min(MAX_DICE, j));
       const pairs = odds.length - 1;
       let p = 0;
       for (let lost = 0; lost <= pairs; lost++) {
         const left = i - lost;
         const def = j - (pairs - lost);
-        p += odds[lost] * (def === 0 ? 1 : left < 2 ? 0 : chanceRows[left][def]);
+        p += odds[lost] * (def === 0 ? 1 : left < 2 ? 0 : rows[left][def]);
       }
       row[j] = p;
     }
   }
-  return chanceRows[a][d];
+  return rows[a][d];
+}
+
+// Pilhas enormes: cada rolagem tira sempre o mesmo total de exércitos, então o número de rolagens
+// é conhecido e as perdas do ataque seguem de perto uma curva normal.
+function approxChance(a, d, dice) {
+  const odds = lossOdds(dice, MAX_DICE);
+  const mean = odds.reduce((s, p, lost) => s + p * lost, 0);
+  const variance = odds.reduce((s, p, lost) => s + p * (lost - mean) ** 2, 0);
+  const rolls = (a + d) / (odds.length - 1);
+  return normalCdf((a - END_SHIFT[dice] - rolls * mean) / Math.sqrt(rolls * variance));
+}
+
+function normalCdf(z) {
+  const x = Math.abs(z) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * x);
+  const tail = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x) / 2;
+  return z < 0 ? tail : 1 - tail;
 }
 
 // ---------- Objetivos ----------
@@ -302,7 +344,6 @@ export function moveTargets(state, fromId) {
 export function redactFor(state, playerId) {
   const s = structuredClone(state);
   s.rng = 0;
-  s.seed = 0;
   s.deck = [];
   s.discard = [];
   if (s.turn.phase === 'over') return s;
@@ -332,8 +373,7 @@ export function createGame({ players, mode = 'objetivos', seed = 1, mapId = MAPS
     v: STATE_VERSION,
     mapId,
     mode,
-    seed: seed >>> 0,
-    rng: seed >>> 0,
+    rng: makeRng(seed),
     seq: 0,
     // A cor segue a ordem de entrada na sala; a ordem de jogar é sorteada logo abaixo.
     players: players.map((p, i) => ({
@@ -545,7 +585,7 @@ function doAttack(state, pid, a) {
       return;
     }
     if (!a.blitz || state.armies[from] < 2) break;
-    dice = Math.min(MAX_DICE, state.armies[from] - 1);
+    dice = Math.min(dice, state.armies[from] - 1); // continua com os dados escolhidos enquanto der
   }
   log(state, `${nameOf(state, pid)} atacou ${terrName(state, to)} a partir de ${terrName(state, from)}.`);
 }
@@ -584,7 +624,10 @@ function eliminate(state, who, by) {
   log(state, `${killer.name} eliminou ${dead.name}.`);
   // Quem tinha esse alvo e não foi quem eliminou passa a precisar de territórios.
   for (const p of state.players) {
-    if (p.id !== by && p.mission && p.mission.type === 'eliminate' && p.mission.targetId === who) p.mission = countMission(state);
+    if (p.id !== by && p.mission && p.mission.type === 'eliminate' && p.mission.targetId === who) {
+      // `lostTarget` avisa só o dono: o objetivo dos outros é redigido por redactFor.
+      p.mission = { ...countMission(state), lostTarget: dead.name };
+    }
   }
 }
 

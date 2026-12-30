@@ -353,23 +353,31 @@ h1, h2, h3, p { margin: 0; }
 .home-foot { font-size: 13px; color: var(--ink-3); text-align: center; }
 
 .resume {
-  display: flex; align-items: center; gap: 12px;
+  display: flex; align-items: center;
   width: 100%;
-  min-height: 64px;
-  padding: 12px 16px;
+  padding-right: 6px;
   border-radius: var(--radius);
   border: 1px solid #98bab9;
   border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
   background: var(--accent-soft);
   color: var(--ink);
+}
+.resume-go {
+  display: flex; align-items: center; gap: 12px;
+  flex: 1; min-width: 0;
+  min-height: 64px;
+  padding: 12px 10px 12px 16px;
+  border: 0; border-radius: inherit;
+  background: none; color: inherit; font: inherit;
   text-align: left;
   cursor: pointer;
 }
+.resume .btn-icon { flex: none; }
 .resume-text { display: grid; gap: 2px; flex: 1; }
 .resume-title { font-weight: 650; }
 .resume-title strong { letter-spacing: 0.08em; }
 .resume-desc { font-size: 14px; color: var(--ink-2); }
-.resume .icon { color: var(--accent); }
+.resume-go .icon { color: var(--accent); }
 
 /* ------------------------------------------------------------------ */
 /* Formulários (entrar, local)                                         */
@@ -520,6 +528,7 @@ h1, h2, h3, p { margin: 0; }
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+.hud-panel:focus { outline: none; }
 .hud-panel.is-compact { padding-top: 12px; gap: 10px; }
 
 @media (min-width: 700px) {
@@ -901,6 +910,15 @@ h1, h2, h3, p { margin: 0; }
 .standing-n { text-align: right; font-weight: 750; font-variant-numeric: tabular-nums; }
 .standing.is-out { color: var(--ink-3); }
 .standing.is-out .standing-n { font-weight: 600; font-size: 14px; }
+/* Próxima partida na mesma sala (tela final) */
+.next-match { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+div.next-match, .next-match > summary { display: grid; gap: 4px; padding: 14px 18px; }
+.next-match > summary { cursor: pointer; list-style: none; border-radius: inherit; }
+.next-match > summary::-webkit-details-marker { display: none; }
+.next-title { font-weight: 700; }
+.next-text { font-size: 15px; color: var(--ink-2); }
+.next-change { font-weight: 650; color: var(--accent); }
+.next-options { padding: 6px 18px 18px; }
 .over-actions { display: grid; gap: 10px; }
 
 /* ------------------------------------------------------------------ */

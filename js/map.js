@@ -102,6 +102,8 @@ export function createMap(container, { geo, data, name = '' }) {
   let upp = 1; // unidades do viewBox por px de tela (com k = 1)
   let vis = { x: vbX, y: vbY, w: vbW, h: vbH }; // área visível em unidades do viewBox
   let anim = null;
+  let goal = null; // vista de destino da animação em curso: [k, tx, ty]
+  let beforeFit = null; // vista de antes do zoom automático (fit); some se a pessoa ampliar por conta própria
 
   // Espaço coberto pelo HUD (topo, direita, baixo, esquerda), publicado pela UI em data-hud-insets.
   function hudInsets() {
@@ -178,6 +180,7 @@ export function createMap(container, { geo, data, name = '' }) {
   function stopAnim() {
     if (anim) cancelAnimationFrame(anim);
     anim = null;
+    goal = null;
   }
 
   function animateView(toK, toTx, toTy, ms = 260) {
@@ -195,6 +198,7 @@ export function createMap(container, { geo, data, name = '' }) {
       applyView();
       return;
     }
+    goal = end;
     const t0 = performance.now();
     const from = [k, tx, ty];
     const step = (now) => {
@@ -205,18 +209,20 @@ export function createMap(container, { geo, data, name = '' }) {
       ty = from[2] + (end[2] - from[2]) * e;
       applyView();
       anim = p < 1 ? requestAnimationFrame(step) : null;
+      if (!anim) goal = null;
     };
     anim = requestAnimationFrame(step);
   }
 
-  function centerOn(x, y, toK) {
+  function centerOn(x, y, toK, ms) {
     const kk = clamp(toK, MIN_K, maxK);
     const cx = vis.x + vis.w / 2;
     const cy = vis.y + vis.h / 2;
-    animateView(kk, cx - x * kk, cy - y * kk);
+    animateView(kk, cx - x * kk, cy - y * kk, ms);
   }
 
   function resetView() {
+    beforeFit = null;
     animateView(1, 0, 0);
   }
 
@@ -235,24 +241,47 @@ export function createMap(container, { geo, data, name = '' }) {
     const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     const pad = 60 * upp;
     const zoom = Math.min(vis.w / (x1 - x0 + pad), vis.h / (y1 - y0 + pad), 3.2);
-    if (zoom > k * 1.15) centerOn((x0 + x1) / 2, (y0 + y1) / 2, zoom);
+    if (zoom > k * 1.15) {
+      const from = goal || [k, tx, ty];
+      centerOn((x0 + x1) / 2, (y0 + y1) / 2, zoom);
+      if (!beforeFit) beforeFit = from;
+    }
   }
 
-  // Só mexe na vista se algum dos territórios estiver fora da área livre.
-  function reveal(ids) {
+  // Desfaz o zoom automático. Não faz nada se a pessoa ampliou ou reduziu o mapa depois dele.
+  function undoFit() {
+    if (!beforeFit) return;
+    const [toK, x, y] = beforeFit;
+    beforeFit = null;
+    animateView(toK, x, y);
+  }
+
+  // Só mexe na vista se algum dos territórios estiver fora da área livre. Devolve se mexeu.
+  function reveal(ids, ms) {
     const pts = ids.map((id) => T[id]).filter(Boolean);
+    if (!pts.length || pointers.size) return false; // com o dedo no mapa, quem manda é a pessoa
+    const [vk, vx, vy] = goal || [k, tx, ty];
+    if (vk <= MIN_K) return false; // o mapa inteiro já está à vista
     const m = BADGE_R * upp;
     const hidden = pts.some((p) => {
-      const x = p.x * k + tx;
-      const y = p.y * k + ty;
+      const x = p.x * vk + vx;
+      const y = p.y * vk + vy;
       return x < vis.x + m || x > vis.x + vis.w - m || y < vis.y + m || y > vis.y + vis.h - m;
     });
-    if (!hidden) return;
+    if (!hidden) return false;
     const xs = pts.map((p) => p.x);
     const ys = pts.map((p) => p.y);
     const w = Math.max(...xs) - Math.min(...xs) + 4 * m;
     const h = Math.max(...ys) - Math.min(...ys) + 4 * m;
-    centerOn((Math.max(...xs) + Math.min(...xs)) / 2, (Math.max(...ys) + Math.min(...ys)) / 2, Math.min(k, vis.w / w, vis.h / h));
+    centerOn((Math.max(...xs) + Math.min(...xs)) / 2, (Math.max(...ys) + Math.min(...ys)) / 2, Math.min(vk, vis.w / w, vis.h / h), ms);
+    return true;
+  }
+
+  // Espera a vista parar (as setas dos efeitos usam a posição final). Nunca passa de 400 ms:
+  // com a página escondida os quadros não rodam.
+  async function settled() {
+    const limit = performance.now() + 400;
+    while (anim && performance.now() < limit) await new Promise((r) => setTimeout(r, 16));
   }
 
   // ---------- Toque ----------
@@ -297,6 +326,7 @@ export function createMap(container, { geo, data, name = '' }) {
         ty0: ty,
       };
     } else if (pts.length >= 2) {
+      beforeFit = null; // pinça: o zoom passa a ser da pessoa
       const [a, b] = pts;
       const mid = clientToSvg((a.x + b.x) / 2, (a.y + b.y) / 2);
       gesture = {
@@ -375,6 +405,7 @@ export function createMap(container, { geo, data, name = '' }) {
         lastTap = null;
         const sp = clientToSvg(p.x, p.y);
         const c = svgToContent(sp);
+        beforeFit = null;
         if (k < 1.75) animateView(2.5, sp.x - c.x * 2.5, sp.y - c.y * 2.5);
         else resetView();
         return;
@@ -395,6 +426,7 @@ export function createMap(container, { geo, data, name = '' }) {
   function onWheel(e) {
     e.preventDefault();
     stopAnim();
+    beforeFit = null;
     const f = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0022));
     zoomAt(k * f, clientToSvg(e.clientX, e.clientY));
   }
@@ -550,7 +582,9 @@ export function createMap(container, { geo, data, name = '' }) {
     onTap,
     focus,
     fit,
+    undoFit,
     reveal,
+    settled,
     pointOf,
     badgeOf: (id) => (T[id] ? T[id].core : null),
     wave,
