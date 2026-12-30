@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="../css/style.css">
 <title>Mapa — demonstração</title>
 <style>
   html, body { margin: 0; height: 100%; font: 15px/1.4 -apple-system, system-ui, sans-serif; color: #1c2026; background: #f6f7f9; }
@@ -10,7 +11,8 @@
   #map { flex: 1; min-height: 0; position: relative; }
   .bar { display: flex; gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); flex-wrap: wrap; align-items: center; border-top: 1px solid #e3e6ea; background: #fff; }
   .bar button { min-height: 44px; padding: 0 14px; border: 1px solid #d5d9de; border-radius: 10px; background: #fff; font: inherit; color: inherit; }
-  #log { flex: 1 1 100%; min-height: 1.4em; color: #4a5260; }
+  #log { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #4a5260; }
+  .bar { flex-wrap: nowrap !important; }
 </style>
 </head>
 <body>
@@ -19,16 +21,17 @@
   <div id="log">Toque num território seu (vermelho) e depois num alvo.</div>
   <button id="reset">Ver tudo</button>
   <button id="focus">Caribe</button>
-  <button id="me">Trocar jogador</button>
+  <button id="me">Trocar</button>
 </div>
 <script type="module">
-import * as data from '../js/map-data.js';
+// ?map=americas|mundo|brasil|corpo
+import { getMap } from '../js/maps/index.js';
 import { createMap } from '../js/map.js';
+import { createFx } from '../js/fx.js';
 
-let geo, geoSrc = 'map-geo';
-try { geo = await import('../js/map-geo.js'); if (!geo.SHAPES) throw 0; }
-catch (_) { geo = await import('./fake-geo.js'); geoSrc = 'fake-geo'; }
-document.documentElement.dataset.geo = geoSrc;
+const info = getMap(new URLSearchParams(location.search).get('map'));
+const { data } = info;
+const geo = await info.loadGeo();
 
 const players = [
   { id: 'p1', name: 'Ana', color: 'vermelho' },
@@ -40,9 +43,15 @@ let seed = 7;
 const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
 const state = { players, owner: {}, armies: {} };
 data.TERRITORIES.forEach((t, i) => { state.owner[t.id] = players[i % 4].id; state.armies[t.id] = 1 + Math.floor(rnd() * 8); });
-state.armies['br-norte'] = 12; state.armies['patagonia'] = 104;
+if (info.id === 'americas') { state.armies['br-norte'] = 12; state.armies.patagonia = 104; }
 
 const map = createMap(document.getElementById('map'), { geo, data });
+// Efeitos sem som e sem a mesa de dados (que é da ui.js).
+const fx = createFx({ map, host: document.getElementById('map'), sound: { play() {} } });
+const board = { roll() {}, reveal() {}, show() {} };
+const hex = (id) => ({ p1: '#c4473a', p2: '#2f6fb3', p3: '#2e9e6a', p4: '#c79a1e' }[id]);
+window.__fx = fx;
+window.__battle = (events, defender) => fx.battle(events, { board, colorOf: hex, attacker: myId, defender });
 let myId = 'p1', selected = null, targets = [];
 const log = (m) => (document.getElementById('log').textContent = m);
 const draw = () => map.render(state, { selected, targets, myId });
@@ -52,33 +61,34 @@ draw();
 map.onTap(async (id) => {
   window.__taps.push(id);
   if (!id) { selected = null; targets = []; draw(); log('Toque no mar: seleção limpa.'); return; }
-  const name = data.TERRITORY_BY_ID[id].name;
+  const name = info.terr[id].name;
   if (selected && targets.includes(id)) {
     const from = selected, a = Math.min(3, state.armies[from] - 1);
     const lossA = Math.floor(rnd() * 2), lossD = 1 + Math.floor(rnd() * 2);
     state.armies[from] = Math.max(1, state.armies[from] - lossA);
     state.armies[id] = state.armies[id] - lossD;
+    const prev = state.owner[id];
     const events = [{ type: 'roll', from, to: id, a: [6, 4, 2].slice(0, a), d: [5, 3], lossA, lossD }];
     if (state.armies[id] <= 0) {
       state.owner[id] = myId; state.armies[id] = Math.max(1, state.armies[from] - 1); state.armies[from] = 1;
       events.push({ type: 'conquer', terr: id, by: myId });
       selected = null; targets = [];
     }
+    await window.__battle(events, prev);
     draw();
-    await map.animate(events);
     log(`Ataque em ${name}: −${lossA} / −${lossD}`);
     return;
   }
   if (state.owner[id] === myId) {
     selected = id;
-    targets = data.TERRITORY_BY_ID[id].adj.filter((n) => state.owner[n] !== myId);
+    targets = info.terr[id].adj.filter((n) => state.owner[n] !== myId);
     log(`${name} selecionado. Alvos: ${targets.length}`);
   } else { selected = null; targets = []; log(`${name} (de outro jogador)`); }
   draw();
 });
 
 document.getElementById('reset').onclick = () => map.resetView();
-document.getElementById('focus').onclick = () => map.focus('cuba-antilhas');
+document.getElementById('focus').onclick = () => map.focus(info.id === 'americas' ? 'cuba-antilhas' : data.TERRITORIES[0].id);
 document.getElementById('me').onclick = () => {
   myId = players[(players.findIndex((p) => p.id === myId) + 1) % 4].id;
   selected = null; targets = []; draw(); log(`Agora você é ${players.find((p) => p.id === myId).name}`);

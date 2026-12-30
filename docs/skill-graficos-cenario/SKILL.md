@@ -1,66 +1,70 @@
 ---
 name: graficos-do-cenario
-description: Use ao criar ou alterar qualquer gráfico do cenário do jogo Conquista das Américas (mapa, territórios, ilhas, rótulos, ligações por mar, cores, ícones de exército, dados e cartas) e antes de entregar uma mudança visual do tabuleiro.
+description: Use ao criar ou alterar qualquer gráfico do cenário do jogo Conquista das Américas (mapas Américas, Mundo, Brasil e Corpo Humano, territórios, ilhas, rótulos, ligações por mar, cores, ícones de exército, dados e cartas) e antes de entregar uma mudança visual do tabuleiro.
 ---
 
 # Gráficos do cenário: Conquista das Américas
 
 ## Quando usar
 
-- Mudar a divisão de territórios, a projeção, o enquadramento ou o nível de detalhe do mapa.
-- Ajustar ilhas pequenas, rótulos (número de exércitos) ou ligações por mar.
+- Criar um mapa novo ou mudar territórios, projeção, enquadramento e nível de detalhe.
+- Ajustar áreas pequenas, rótulos (número de exércitos) ou ligações pontilhadas.
 - Criar ou trocar paleta, ícones de exército, dados ou cartas.
 - Revisar uma tela do jogo antes de entregar.
 
-Arquivos deste fluxo: `tools/build-map.mjs` (gera), `tools/check-geo.mjs` (testa),
-`tools/render-preview.mjs` (prévia), `js/map-geo.js` (saída gerada, nunca editar à mão),
-`assets/`. Os dados do jogo (`js/map-data.js`) são a fonte da verdade e não se alteram aqui.
+## Arquivos
 
-## Como funciona (passo a passo)
+| Papel | Arquivo |
+|---|---|
+| Dados (fonte da verdade, à mão) | `js/maps/<id>-data.js`: `REGIONS`, `TERRITORIES`, `SEA_LINKS`, `MISSIONS` |
+| Desenho (gerado, nunca editar) | `js/maps/<id>-geo.js`: `VIEWBOX`, `SHAPES`, `DECOR` |
+| Catálogo | `js/maps/index.js` |
+| Geradores | `tools/build-americas.mjs`, `build-mundo.mjs`, `build-brasil.mjs`, `build-corpo.mjs` |
+| Funções comuns | `tools/lib/geo.mjs` (união, cartograma, rótulo, ligação, escrita) |
+| Prévia e teste | `tools/render-preview.mjs`, `tests/maps.test.mjs` |
 
-1. **Dados de domínio público.** O mapa vem do Natural Earth 1:10m admin-1
-   (`ne_10m_admin_1_states_provinces.geojson`). O script baixa para `tools/cache/`
-   e só faz `JSON.parse`: trate o arquivo como dado não confiável, nunca execute nada dele.
-   Usar um único conjunto (admin-1) garante fronteiras idênticas entre vizinhos.
-2. **Agrupamento em territórios.** A função `assign()` liga cada estado/província a um id
-   de `map-data.js`. Regras atuais: EUA por estados (oeste/centro/leste); Canadá por
-   províncias; Brasil pelas 5 regiões do IBGE (siglas ISO); Argentina norte × Patagônia
-   (Neuquén, Río Negro, Chubut, Santa Cruz, Tierra del Fuego, La Pampa); México norte × sul;
-   América Central = Guatemala a Panamá + Belize; Grandes Antilhas = Cuba (com Guantánamo),
-   Jamaica, Hispaniola, Porto Rico, Bahamas, Turks e Caicos; Pequenas Antilhas = ilhas do
-   leste do Caribe, ABC e Trinidad e Tobago; Guianas incluem a Guiana Francesa (vem como
-   província da França). Território novo exige id novo em `map-data.js` antes.
-3. **Projeção.** Azimutal equivalente de Lambert centrada em (-82°, 14°), girada 12° no
-   plano para o continente ficar alto e estreito (retrato do iPhone). Equivalente = áreas
-   honestas (a Groenlândia não fica gigante). Mudou `LON0`, `LAT0` ou `ROT`? Gere a prévia
-   e confira o formato; o viewBox tem altura fixa 1600 e deve continuar em retrato.
-4. **Recortes.** Ficam de fora: Havaí, Aleutas além de 180°, arquipélago ártico acima de
-   73,5°N, Galápagos e ilhas oceânicas, San Andrés. Ilhotas abaixo do limite de área somem
-   depois da união (nunca antes, para não abrir buracos em distritos pequenos).
-5. **União e simplificação.** `topojson-server` monta a topologia, `topojson-simplify`
-   simplifica (Visvalingam) preservando as fronteiras compartilhadas e `topojson-client`
-   `merge` une os estados de cada território sem contornos internos. O limiar é escolhido
-   por busca binária para o arquivo ficar perto de 135 KB (limite rígido: 150 KB).
-   Coordenadas com 1 casa decimal, caminhos relativos (`M x y l dx dy ... z`).
-6. **Ampliação esquemática de ilhas.** Antilhas são ampliadas em torno do centro de cada
-   ilha (ou grupo de ilhotas a menos de 20 km): alvo x1,3 nas grandes, x1,8 nas médias,
-   x2,6 a x5 nas pequenas, com redução automática onde encostaria em outra ilha ou no
-   continente (margem de 6 km). O arco das Pequenas Antilhas é aberto x1,4 a partir do
-   mar do Caribe. Trinidad e Aruba/Curaçao/Bonaire não se movem. Isso é declarado no
-   cabeçalho de `map-geo.js`; qualquer nova ampliação também precisa ser declarada.
-7. **Rótulos.** `label {x,y}` = polo de inacessibilidade (polylabel) do maior polígono,
-   onde cabe o número de exércitos. `LABEL_NEAR` puxa o rótulo para perto de um ponto
-   preferido (Cuba central; Guadalupe nas Pequenas Antilhas) sem encostar na costa.
-8. **Ligações por mar.** Uma por par de `SEA_LINKS`. `LINK_HINTS` dá uma referência
-   (lon, lat) em cada lado; a ligação une os pontos de costa mais próximos perto dessas
-   referências, com curva quadrática suave. Só o `d` vai para o arquivo; o estilo
-   pontilhado é do front-end (`stroke-dasharray`, `vector-effect: non-scaling-stroke`).
+## Como criar um mapa novo
+
+1. **Dados.** Divisão, nomes e vizinhança próprios (nada de War ou Risk). Bônus perto de
+   `0,4 x territórios + 0,6 x territórios de fronteira`. De 4 a 6 objetivos, cada um pedindo 40 a 55% do mapa.
+2. **Gerador.** Copie `build-brasil.mjs` (mapa geográfico) ou `build-corpo.mjs` (desenho livre).
+3. **Vizinhança.** Rode com `DEBUG=1`: o gerador lista as fronteiras desenhadas com o comprimento.
+   Fronteira desenhada e lista `adj` têm de ser iguais; o que não encosta vai para `SEA_LINKS`.
+   Contato minúsculo ou de um só ponto confunde: mude o agrupamento ou alongue a divisa e declare.
+4. **Prévia, teste e catálogo** (checklist no fim). Só registre em `index.js` com tudo verde.
+
+## Mapas geográficos (Américas, Mundo, Brasil)
+
+1. **Dados de domínio público.** Natural Earth 1:10m admin-1, baixado para `tools/cache/` e lido só com
+   `JSON.parse` (dado não confiável). Um único conjunto garante fronteiras idênticas entre vizinhos.
+2. **Agrupamento.** `assign()` liga cada estado ou província a um território. No Mundo a lógica é física
+   (bacias, planaltos, arcos de ilhas), não política.
+3. **Projeção.** Américas: Lambert azimutal girada 12°, em retrato. Mundo: Natural Earth (Patterson)
+   esticada, com o corte no estreito de Bering e as Américas trazidas para leste. Brasil: Lambert azimutal.
+4. **União e simplificação.** topojson: `mergedTopology` une sem contornos internos e `simplifyToBudget`
+   busca o limiar que cabe no orçamento (limite rígido de 150 KB por arquivo).
+5. **Ampliação esquemática.** Mundo e Brasil usam `cartogram()` (Dougenik): cresce o que é pequeno e
+   encolhe o que é grande sem romper fronteiras. Preferir isso a linhas de chamada: o território
+   continua no lugar e tocável. Áreas-alvo em `FLOOR` (Brasil) e `BOOST` (Mundo). Nas Américas, as
+   Antilhas são ampliadas ilha a ilha. Toda ampliação é declarada no cabeçalho do arquivo gerado.
+6. **Rótulo.** Polo de inacessibilidade do maior polígono; `LABEL` ou `LABEL_NEAR` puxa para um ponto preferido.
+7. **Ligações.** Cada par de `SEA_LINKS` tem uma referência (lon, lat) de cada lado em `LINKS` ou
+   `LINK_HINTS`. Pacífico a Lena e Amur sai por uma borda do mapa e entra pela outra.
+
+## Corpo Humano (desenho próprio)
+
+- Silhueta e núcleo de cada órgão são curvas definidas por pontos no próprio script. Nunca decalcar atlas.
+- Tudo é pintado numa grade; o que sobra vai para o núcleo mais próximo, então não há área morta.
+- Direito do paciente = esquerda da tela. O teste confere.
+- Vizinhança por contiguidade defensável; ligação pontilhada só por nervo ou vaso real (plexo braquial,
+  isquiático). As ligações ficam na camada abaixo da terra: precisam passar por fora do corpo.
+- Sulcos, fissuras e haustros são linhas de área zero dentro do próprio caminho (`D`), com folga da borda.
 
 ## Paleta e estilo
 
-- Fundo claro e mar suave: mar `#f4f7fa`, retícula `#e3e9ef` (1 px), terra neutra pelos
+- Fundo claro e mar suave: mar `#eaf0f5`, retícula `#cfdbe6` (0,6 px), terra neutra pelos
   `REGIONS[].tint`. Contorno entre territórios branco, fino (1 a 1,5 px, sem escalar).
-- Donos: somente `PLAYER_COLORS` de `map-data.js`. Não inventar tons novos para jogadores.
+- Donos: somente `PLAYER_COLORS` de `js/constants.js`. Não inventar tons novos para jogadores.
 - Destaques (seleção, alvo) por contorno mais grosso ou leve escurecimento, nunca por
   uma sétima cor que possa ser confundida com um jogador.
 
@@ -89,21 +93,18 @@ Registre a fonte no cabeçalho do arquivo gerado.
 
 ## Exemplos
 
-- Mudar um estado de território: editar o conjunto em `assign()` (ex.: `US_CENTER`) e
-  rodar o checklist.
-- Ilha sumiu ou ficou pequena: ajustar `CLUSTER_GAP`, `MARGIN` ou os fatores alvo da
-  seção 2 do script; nunca editar `map-geo.js` à mão.
-- Ligação torta: mexer só no par correspondente de `LINK_HINTS`.
+- Mudar um estado de território: editar o conjunto em `assign()`, rodar com `DEBUG=1` e ajustar `adj`.
+- Estado difícil de tocar no Brasil: subir o valor dele em `FLOOR` (km²) e gerar de novo.
+- Ligação torta: mexer só no par correspondente de `LINKS` ou `LINK_HINTS`.
+- Órgão com forma ruim: mover os pontos do núcleo em `shapesSrc`; a fronteira se refaz sozinha.
 
 ## Checklist de verificação
 
-1. `cd tools && npm install && node build-map.mjs` (gera `js/map-geo.js`).
-2. `node tools/check-geo.mjs`: 29 ids, rótulos dentro do viewBox e do próprio território,
-   ligações completas, retrato, arquivo < 150 KB. Tem de dar `ok`.
-3. `node tools/render-preview.mjs --iphone` e, com cores de jogador, `--players`.
-   Abrir `assets/preview.png`, `preview-players.png` e `preview-iphone.png` e olhar de
-   verdade: Brasil em 5 regiões no lugar certo, sem contornos internos, sem frestas entre
-   vizinhos, Antilhas visíveis, ligações saindo da costa certa.
-4. Conferir no tamanho do iPhone (390×844) e do iPad (820×1180), retrato e paisagem,
-   com zoom: cada território tocável (selo de 44 px no mínimo no zoom de jogo).
+1. `cd tools && npm install && node build-<id>.mjs`.
+2. `node --test tests/maps.test.mjs`: ids, simetria, grafo conexo, bônus, objetivos, rótulo dentro da
+   forma, selos separados com zoom 4, fronteira desenhada igual à vizinhança, arquivo < 150 KB.
+3. `node tools/render-preview.mjs <id>` e olhar de verdade `assets/<id>-regioes.png`,
+   `<id>-jogadores.png` e `<id>-iphone.png` (390 px sem zoom e com zoom 4 no ponto mais denso).
+   O script informa o zoom necessário para separar os selos de 28 px.
+4. Conferir no jogo em iPhone e iPad, retrato e paisagem.
 5. Contraste do selo de exércitos conferido para as 6 cores.

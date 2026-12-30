@@ -47,7 +47,7 @@
   transition: fill 220ms ease;
 }
 
-.cm-dim-layer, .cm-outline-layer, .cm-badges, .cm-fx { pointer-events: none; }
+.cm-dim-layer, .cm-outline-layer, .cm-badges { pointer-events: none; }
 
 .cm-dim { fill: #141a22; fill-opacity: 0; transition: fill-opacity 160ms ease; }
 .cm-dim.is-dim { fill-opacity: 0.2; }
@@ -100,48 +100,12 @@
 .cm-badge.is-selected .cm-badge-num { font-weight: 750; }
 .cm-badge-core { transition: opacity 160ms ease; transform-box: fill-box; transform-origin: center; }
 
-/* Efeitos */
-.cm-outline.fx-pulse {
-  stroke: #ffffff;
-  stroke-width: 3;
-  animation: cm-pulse 520ms ease-out;
-}
-@keyframes cm-pulse {
-  0% { stroke-opacity: 0; stroke-width: 1; }
-  30% { stroke-opacity: 1; stroke-width: 5; }
-  100% { stroke-opacity: 0; stroke-width: 2; }
-}
-.cm-outline.is-selected.fx-pulse { stroke: var(--cm-select); }
-
-.cm-badge.fx-pop .cm-badge-core { animation: cm-pop 380ms cubic-bezier(.3, 1.6, .5, 1); }
-@keyframes cm-pop {
-  0% { transform: scale(1); }
-  40% { transform: scale(1.22); }
-  100% { transform: scale(1); }
-}
-
-.cm-dim.fx-flash { animation: cm-flash 480ms ease-out; }
-@keyframes cm-flash {
-  0% { fill: #ffffff; fill-opacity: 0.85; }
-  100% { fill: #ffffff; fill-opacity: 0; }
-}
-
-.cm-float text {
-  fill: #c2321f;
-  font: 750 15px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif;
-  stroke: #ffffff;
-  stroke-width: 3px;
-  paint-order: stroke;
-  animation: cm-float 540ms ease-out forwards;
-}
-@keyframes cm-float {
-  0% { opacity: 0; transform: translateY(4px); }
-  20% { opacity: 1; }
-  100% { opacity: 0; transform: translateY(-18px); }
-}
+/* Efeitos (animados por js/fx.js e js/map.js, só transform e opacity) */
+.cm-wave-layer { pointer-events: none; }
+.cm-wave { transform-box: fill-box; transform-origin: center; }
+.cm-glow { fill: #ffffff; stroke: #ffffff; stroke-width: 4; }
 
 @media (prefers-reduced-motion: reduce) {
   .cm-terr, .cm-dim, .cm-badge-core, .cm-badge-name { transition: none; }
   .cm-outline.is-target { animation: none; }
-  .cm-outline.fx-pulse, .cm-badge.fx-pop .cm-badge-core, .cm-dim.fx-flash, .cm-float text { animation: none; }
 }

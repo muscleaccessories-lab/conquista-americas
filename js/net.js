@@ -2,12 +2,15 @@
 // O anfitrião é a autoridade: valida cada ação com o engine e envia a cada
 // jogador o estado já redigido para ele. O modo local usa o mesmo engine, sem rede.
 
-import { createGame, applyAction, redactFor, botAction } from './engine.js';
+import { createGame, applyAction, redactFor, botAction, STATE_VERSION } from './engine.js';
+import { MAPS } from './maps/index.js';
 
-export const PEER_PREFIX = 'conquista-americas-v1-';
+export const PEER_PREFIX = 'conquista-americas-v2-';
 export const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // sem I e O (e sem dígitos)
 const MAX_PLAYERS = 6;
 const BOT_DELAY = 700;
+const BOT_FAST = 0.45; // velocidade rápida
+export const TURN_LIMITS = [0, 60, 90, 120]; // segundos por turno (0 = sem limite)
 const OFFLINE_SKIP_MS = 60_000;
 const PING_MS = 4_000;
 const SILENCE_MS = 15_000;
@@ -85,10 +88,17 @@ function createEmitter() {
   };
 }
 
+// Salvo de versão antiga (sem v:2), vencido ou estragado é descartado sem erro.
+function usableSave(s) {
+  return !!s && s.v === STATE_VERSION && !!s.code && Array.isArray(s.players)
+    && Date.now() - (s.savedAt || 0) < SAVE_MAX_AGE
+    && (!s.full || (s.full.v === STATE_VERSION && validMap(s.full.mapId)));
+}
+
 // Partida salva pelo anfitrião (para a tela inicial oferecer "voltar à partida").
 export function savedHostGame() {
   const s = store.get(STORE_HOST);
-  if (!s || !s.code || Date.now() - (s.savedAt || 0) > SAVE_MAX_AGE) return null;
+  if (!usableSave(s)) return null;
   if (s.full && s.full.turn.phase === 'over') return null;
   return { code: s.code, started: !!s.full, players: s.players.map(({ id, name, isBot }) => ({ id, name, isBot })) };
 }
@@ -123,6 +133,43 @@ function messageSize(msg) {
   if (typeof msg === 'string') return msg.length;
   if (msg && typeof msg.byteLength === 'number') return msg.byteLength;
   try { return JSON.stringify(msg).length; } catch { return Infinity; }
+}
+
+const validMap = (id) => typeof id === 'string' && MAPS.some((m) => m.id === id);
+const validLimit = (n) => TURN_LIMITS.includes(n);
+
+// ---------- tamanho das mensagens de estado ----------
+// O PeerJS (JSON) recusa mensagens acima de ~16 KB. Um ataque contínuo entre pilhas grandes
+// gera centenas de rolagens; na rede vai um resumo e a última rolagem, que decide a cena.
+export const MAX_STATE_BYTES = 14_000;
+const KEEP_ROLLS = 6;
+const bytesOf = (msg) => new TextEncoder().encode(JSON.stringify(msg)).length;
+
+// Junta as rolagens mais antigas num evento { type:'rolls', count, lossA, lossD }.
+export function compactEvents(events, keep = KEEP_ROLLS) {
+  const rolls = events.filter((e) => e.type === 'roll');
+  if (rolls.length <= keep) return events;
+  const old = new Set(rolls.slice(0, rolls.length - keep));
+  const first = rolls[0];
+  const sum = { type: 'rolls', from: first.from, to: first.to, count: old.size, lossA: 0, lossD: 0 };
+  for (const r of old) { sum.lossA += r.lossA; sum.lossD += r.lossD; }
+  const out = [];
+  for (const e of events) {
+    if (e === first) out.push(sum);
+    if (!old.has(e)) out.push(e);
+  }
+  return out;
+}
+
+// Mensagem de estado que sempre cabe: se preciso, encurta o histórico e depois os eventos.
+export function packState(state, events, left = null, maxBytes = MAX_STATE_BYTES) {
+  let msg = { t: 'state', state, events: compactEvents(events), left };
+  for (const keepLog of [20, 8, 0]) {
+    if (bytesOf(msg) <= maxBytes) return msg;
+    msg = { ...msg, state: { ...state, log: keepLog ? state.log.slice(-keepLog) : [] }, events: compactEvents(events, 1) };
+  }
+  if (bytesOf(msg) > maxBytes) msg.events = msg.events.filter((e) => e.type !== 'place').slice(-12);
+  return msg;
 }
 
 // ---------- transporte PeerJS (trocável) ----------
@@ -256,43 +303,95 @@ export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } 
 }
 
 // ---------- partida rodando (anfitrião e modo local) ----------
-// Guarda o estado completo, aplica ações, agenda os bots e avisa quem ouve.
+// Guarda o estado completo, aplica ações, agenda os bots, conta o tempo do turno e avisa quem ouve.
 
-function createRunner({ full, botDelay, onChange }) {
+function createRunner({ full, botDelay, turnLimit = 0, manualClock = false, onChange }) {
   let botTimer = null;
+  let clockTimer = null;
+  let deadline = null; // horário local em que o turno acaba
+  let clockKey = null;
+  let speed = 1;
   let stopped = false;
+  const current = () => full.players[full.turn.idx];
+  const turnKey = () => `${full.turn.idx}:${full.turn.round}`;
+
+  function stopClock() {
+    clearTimeout(clockTimer);
+    clockTimer = null;
+    deadline = null;
+  }
+
+  function startClock() {
+    stopClock();
+    if (stopped || !turnLimit || full.turn.phase === 'over' || current().isBot) return;
+    const { id } = current();
+    const key = turnKey();
+    deadline = Date.now() + turnLimit * 1000;
+    clockTimer = setTimeout(() => {
+      if (stopped || full.turn.phase === 'over' || turnKey() !== key) return;
+      runner.apply(id, { type: 'endTurn', force: true }, [{ type: 'timeout', who: id }]);
+    }, turnLimit * 1000);
+    if (clockTimer.unref) clockTimer.unref();
+  }
+
+  // Turno novo: relógio novo. Com manualClock (vários no mesmo aparelho) ele só anda
+  // quando a pessoa confirma que pegou o aparelho.
+  function syncClock() {
+    if (full.turn.phase === 'over') { stopClock(); return; }
+    if (turnKey() === clockKey) return;
+    clockKey = turnKey();
+    if (manualClock) stopClock();
+    else startClock();
+  }
+
   const runner = {
     get full() { return full; },
     set full(v) { full = v; },
-    apply(pid, action) {
+    get deadline() { return deadline; },
+    get left() { return deadline == null ? null : Math.max(0, deadline - Date.now()); },
+    startClock,
+    setFast(fast) { speed = fast ? BOT_FAST : 1; },
+    // Lugar passou ao computador no meio do turno: o relógio dele não vale mais.
+    botTookOver() { if (current().isBot) stopClock(); runner.scheduleBot(); },
+    apply(pid, action, before = []) {
       const r = applyAction(full, pid, action); // lança Error em ação ilegal
       full = r.state;
-      onChange(r.events);
-      runner.scheduleBot();
+      syncClock();
+      onChange([...before, ...r.events]);
+      // Depois de uma batalha espera o dobro, para dar para ver os dados.
+      runner.scheduleBot(r.events.some((e) => e.type === 'roll') ? 2 : 1);
     },
-    scheduleBot() {
+    scheduleBot(factor = 1) {
       if (stopped || botTimer || !full || full.turn.phase === 'over') return;
-      const cur = full.players[full.turn.idx];
+      const cur = current();
       if (!cur.isBot) return;
       botTimer = setTimeout(() => {
         botTimer = null;
-        if (stopped || full.turn.phase === 'over' || full.players[full.turn.idx].id !== cur.id) return;
+        if (stopped || full.turn.phase === 'over' || current().id !== cur.id) return;
         try {
           runner.apply(cur.id, botAction(full, cur.id) || { type: 'endTurn', force: true });
         } catch {
           // Nunca deixa a partida travar por causa de um bot.
           try { runner.apply(cur.id, { type: 'endTurn', force: true }); } catch (e) { console.error(e); }
         }
-      }, botDelay);
+      }, botDelay * factor * speed);
     },
     stop() {
       stopped = true;
       clearTimeout(botTimer);
       botTimer = null;
+      stopClock();
     },
   };
+  syncClock();
   return runner;
 }
+
+// Estado que a interface recebe: `turn.deadline` é o horário local do fim do turno (ou null).
+const withDeadline = (state, left) => {
+  state.turn.deadline = typeof left === 'number' && Number.isFinite(left) ? Date.now() + Math.max(0, left) : null;
+  return state;
+};
 
 // ---------- anfitrião ----------
 
@@ -301,17 +400,19 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   const t = transport || createPeerTransport();
   const ev = createEmitter();
   const saved = resume ? store.get(STORE_HOST) : null;
-  const canResume = saved && saved.code && Date.now() - (saved.savedAt || 0) < SAVE_MAX_AGE
-    && !(saved.full && saved.full.turn.phase === 'over');
+  const canResume = usableSave(saved) && !(saved.full && saved.full.turn.phase === 'over');
 
   let code;
   let players;
   let mode = 'objetivos';
+  let mapId = MAPS[0].id;
+  let turnLimit = 0;
   let nextId = 2;
   let runner = null;
   const conns = new Set(); // { conn, pid, lastSeen }
   let session = null;
   let closing = false; // leave() já foi chamado
+  let fast = false;
   let status = 'conectando';
   function setStatus(s) {
     status = s;
@@ -322,6 +423,8 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
 
   if (canResume) {
     ({ code, players, mode, nextId } = saved);
+    if (validMap(saved.mapId)) mapId = saved.mapId;
+    if (validLimit(saved.turnLimit)) turnLimit = saved.turnLimit;
     players.forEach((p) => { if (p.id !== 'p1' && !p.isBot) { p.online = false; p.offlineSince = Date.now(); } });
   } else {
     store.remove(STORE_HOST);
@@ -350,11 +453,13 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   const publicLobby = () => ({
     players: players.map(({ id, name: n, isBot, online, offlineSince }) => ({ id, name: n, isBot, online, offlineSince })),
     mode,
+    mapId,
+    turnLimit,
   });
 
   function save() {
     if (closing) return;
-    store.set(STORE_HOST, { code, players, mode, nextId, full: runner ? runner.full : null, savedAt: Date.now() });
+    store.set(STORE_HOST, { v: STATE_VERSION, code, players, mode, mapId, turnLimit, nextId, full: runner ? runner.full : null, savedAt: Date.now() });
   }
 
   function broadcastLobby() {
@@ -366,14 +471,15 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
 
   function broadcastState(events = []) {
     const full = runner.full;
-    for (const c of conns) if (c.pid) c.conn.send({ t: 'state', state: redactFor(full, c.pid), events });
-    session.state = redactFor(full, me);
-    ev.emit('state', session.state, events);
+    for (const c of conns) if (c.pid) c.conn.send(packState(redactFor(full, c.pid), events, runner.left));
+    session.state = withDeadline(redactFor(full, me), runner.left);
+    ev.emit('state', session.state, compactEvents(events));
     save();
   }
 
   function startRunner(full) {
-    runner = createRunner({ full, botDelay, onChange: broadcastState });
+    runner = createRunner({ full, botDelay, turnLimit, onChange: broadcastState });
+    runner.setFast(fast);
   }
 
   function onConnection(conn) {
@@ -471,7 +577,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     entry.pid = p.id;
     entry.conn.send({ t: 'welcome', playerId: p.id });
     broadcastLobby();
-    if (runner) entry.conn.send({ t: 'state', state: redactFor(runner.full, p.id), events: [] });
+    if (runner) entry.conn.send(packState(redactFor(runner.full, p.id), [], runner.left));
   }
 
   function onAct(entry, action) {
@@ -521,6 +627,21 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       broadcastLobby();
       return true;
     }),
+    setMap: hostOnly((id) => {
+      if (runner) throw new Error('A partida já começou.');
+      if (!validMap(id)) throw new Error('Mapa inválido.');
+      mapId = id;
+      broadcastLobby();
+      return true;
+    }),
+    setTurnLimit: hostOnly((n) => {
+      if (runner) throw new Error('A partida já começou.');
+      if (!validLimit(n)) throw new Error('Tempo por turno inválido.');
+      turnLimit = n;
+      broadcastLobby();
+      return true;
+    }),
+    setFast(v) { fast = !!v; if (runner) runner.setFast(fast); },
     addBot: hostOnly(() => {
       if (runner) throw new Error('A partida já começou.');
       if (players.length >= MAX_PLAYERS) throw new Error('A sala está cheia (máximo de 6).');
@@ -553,8 +674,8 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
         const sp = full.players.find((x) => x.id === id);
         if (sp) sp.isBot = true;
         runner.full = full;
+        runner.botTookOver();
         broadcastState([]);
-        runner.scheduleBot();
       }
       broadcastLobby();
       return true;
@@ -572,6 +693,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       startRunner(createGame({
         players: players.map(({ id, name: n, isBot }) => ({ id, name: n, isBot })),
         mode,
+        mapId,
         seed: randomUint32(),
       }));
       broadcastLobby();
@@ -610,7 +732,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
 
   if (canResume && saved.full) {
     startRunner(saved.full);
-    session.state = redactFor(saved.full, me);
+    session.state = withDeadline(redactFor(saved.full, me), runner.left);
     runner.scheduleBot();
   }
   save();
@@ -654,7 +776,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     code,
     isHost: false,
     me: null,
-    lobby: { players: [], mode: 'objetivos' },
+    lobby: { players: [], mode: 'objetivos', mapId: MAPS[0].id, turnLimit: 0 },
     state: null,
     status: 'conectando',
     inviteHash: `#sala-${code}`,
@@ -665,6 +787,8 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
       return true;
     },
     setMode: () => hostOnlyError(),
+    setMap: () => hostOnlyError(),
+    setTurnLimit: () => hostOnlyError(),
     addBot: () => hostOnlyError(),
     removePlayer: () => hostOnlyError(),
     start: () => hostOnlyError(),
@@ -743,8 +867,12 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   function onMessage(c, msg) {
     if (msg.t === 'ping') c.send({ t: 'pong' });
     else if (msg.t === 'lobby') { session.lobby = msg.lobby; ev.emit('lobby', msg.lobby); }
-    else if (msg.t === 'state') {
-      session.state = msg.state;
+    else if (msg.t === 'state' && msg.state && msg.state.turn) {
+      if (msg.state.v !== STATE_VERSION || !validMap(msg.state.mapId)) {
+        ev.emit('error', 'O anfitrião usa outra versão do jogo. Recarregue a página.');
+        return;
+      }
+      session.state = withDeadline(msg.state, msg.left);
       // Fim da partida: o lugar não precisa mais ser guardado. Nova partida: volta a guardar.
       if (msg.state && msg.state.turn && msg.state.turn.phase === 'over') forget();
       else if (!left && !kicked) remember();
@@ -826,7 +954,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
 
 // ---------- modo local (mesmo aparelho e/ou contra bots) ----------
 
-export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos', seed, botDelay = BOT_DELAY } = {}) {
+export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos', mapId = MAPS[0].id, turnLimit = 0, seed, botDelay = BOT_DELAY } = {}) {
   const humans = names.map((n, i) => ({ id: `p${i + 1}`, name: cleanName(n, `Jogador ${i + 1}`), isBot: false }));
   const total = humans.length + bots;
   if (total < 2 || total > MAX_PLAYERS) throw new Error('A partida precisa de 2 a 6 jogadores.');
@@ -834,6 +962,8 @@ export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos
     ...humans,
     ...Array.from({ length: bots }, (_, i) => ({ id: `p${humans.length + i + 1}`, name: `Computador ${i + 1}`, isBot: true })),
   ];
+  if (!validMap(mapId)) throw new Error('Mapa inválido.');
+  if (!validLimit(turnLimit)) throw new Error('Tempo por turno inválido.');
   const ev = createEmitter();
   let viewer = humans.length ? humans[0].id : null; // de quem os segredos aparecem
 
@@ -842,7 +972,7 @@ export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos
     isHost: true,
     me: null,
     viewer,
-    lobby: { players: players.map((p) => ({ ...p, online: true, offlineSince: null })), mode },
+    lobby: { players: players.map((p) => ({ ...p, online: true, offlineSince: null })), mode, mapId, turnLimit },
     state: null,
     status: 'online',
     on: ev.on,
@@ -859,6 +989,15 @@ export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos
       }
     },
     setMode: () => notLocal(),
+    setMap: () => notLocal(),
+    setTurnLimit: () => notLocal(),
+    setFast: (v) => runner.setFast(v),
+    // Vários no mesmo aparelho: o relógio só começa quando a pessoa confirma que é ela.
+    beginTurn() {
+      if (humans.length < 2 || runner.deadline != null || !turnLimit) return;
+      runner.startClock();
+      refresh([]);
+    },
     addBot: () => notLocal(),
     removePlayer: () => notLocal(),
     start: () => true, // a partida local já começa criada
@@ -876,13 +1015,15 @@ export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos
     const cur = full.players[full.turn.idx];
     if (!cur.isBot) viewer = cur.id;
     session.viewer = viewer;
-    session.state = redactFor(full, viewer);
-    ev.emit('state', session.state, events);
+    session.state = withDeadline(redactFor(full, viewer), runner.left);
+    ev.emit('state', session.state, compactEvents(events));
   }
 
   const runner = createRunner({
-    full: createGame({ players, mode, seed: seed == null ? randomUint32() : seed }),
+    full: createGame({ players, mode, mapId, seed: seed == null ? randomUint32() : seed }),
     botDelay,
+    turnLimit,
+    manualClock: humans.length > 1,
     onChange: refresh,
   });
   refresh([]);

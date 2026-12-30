@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Gera js/map-geo.js a partir do Natural Earth (domínio público).
+// Gera js/maps/americas-geo.js a partir do Natural Earth (domínio público).
 //
-// Uso:  cd tools && npm install && node build-map.mjs
+// Uso:  cd tools && npm install && node build-americas.mjs
 // Dependências (só de build, em tools/node_modules): topojson-server,
 // topojson-simplify, topojson-client. Servem para unir estados em territórios
 // sem contornos internos e para simplificar preservando as fronteiras
@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { topology } from 'topojson-server';
 import { presimplify, simplify } from 'topojson-simplify';
 import { merge } from 'topojson-client';
-import { TERRITORIES, SEA_LINKS } from '../js/map-data.js';
+import { TERRITORIES, SEA_LINKS } from '../js/maps/americas-data.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -25,7 +25,7 @@ const CACHE = path.join(HERE, 'cache');
 const SRC_URL =
   'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_admin_1_states_provinces.geojson';
 const SRC_FILE = path.join(CACHE, 'ne_10m_admin_1_states_provinces.geojson');
-const OUT_FILE = path.join(ROOT, 'js', 'map-geo.js');
+const OUT_FILE = path.join(ROOT, 'js', 'maps', 'americas-geo.js');
 const MAX_BYTES = 150 * 1024;
 const TARGET_BYTES = 135 * 1024;
 
@@ -345,6 +345,7 @@ function buildShapes(minWeight) {
 const LINK_HINTS = {
   'groenlandia|noroeste-canada': [[-56, 72.5], [-71, 70.5]],
   'groenlandia|leste-canada': [[-46, 61.5], [-61.5, 57.5]],
+  'noroeste-canada|leste-canada': [[-68, 62.6], [-70, 61]],
   'eua-leste|cuba-antilhas': [[-80.4, 25.4], [-81.2, 23.1]],
   'mexico-sul|cuba-antilhas': [[-86.8, 21.4], [-84.9, 21.9]],
   'cuba-antilhas|pequenas-antilhas': [[-65.6, 18.0], [-64.7, 17.75]],
@@ -444,7 +445,7 @@ function render(minWeight) {
   const out = {};
   for (const t of TERRITORIES) out[t.id] = { d: shapes[t.id].d, label: labelFor(t.id, shapes[t.id].polys) };
   const decor = { sea: `M0 0H${W}V${H}H0z`, graticule: buildGraticule(), links: buildLinks(shapes) };
-  const header = `// GERADO por tools/build-map.mjs — não editar à mão.
+  const header = `// GERADO por tools/build-americas.mjs — não editar à mão.
 // Fonte: Natural Earth 1:10m admin-1 (domínio público, naturalearthdata.com).
 // Projeção: azimutal equivalente de Lambert centrada em ${LON0}°, ${LAT0}°,
 // girada ${ROT}° no plano; 1 unidade ≈ ${KM_PER_UNIT.toFixed(1)} km.
@@ -476,4 +477,4 @@ for (let i = 0; i < 18; i++) {
 if (!best) throw new Error('não coube no orçamento');
 if (Buffer.byteLength(best.txt) > MAX_BYTES) throw new Error('arquivo grande demais');
 fs.writeFileSync(OUT_FILE, best.txt);
-console.log(`js/map-geo.js: ${(Buffer.byteLength(best.txt) / 1024).toFixed(1)} KB, viewBox 0 0 ${W} ${H}, limiar ${best.w.toFixed(3)}, ilhas ampliadas: ${schematicNotes.length}`);
+console.log(`js/maps/americas-geo.js: ${(Buffer.byteLength(best.txt) / 1024).toFixed(1)} KB, viewBox 0 0 ${W} ${H}, limiar ${best.w.toFixed(3)}, ilhas ampliadas: ${schematicNotes.length}`);

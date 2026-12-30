@@ -1,8 +1,6 @@
 // Mapa FALSO: círculos em grade por região, com data-terr para os testes tocarem.
-import { TERRITORIES, REGIONS } from '../../js/map-data.js';
-
 const NS = 'http://www.w3.org/2000/svg';
-export function createMap(container) {
+export function createMap(container, { data: { TERRITORIES, REGIONS } }) {
   const svg = document.createElementNS(NS, 'svg');
   svg.setAttribute('viewBox', '0 0 600 1000');
   svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
@@ -16,7 +14,7 @@ export function createMap(container) {
   const rows = [];
   REGIONS.forEach((r) => rows.push(TERRITORIES.filter((t) => t.region === r.id)));
   let y = 130;
-  rows.forEach((row, ri) => {
+  rows.forEach((row) => {
     const per = 4;
     row.forEach((t, i) => {
       const cx = 90 + (i % per) * 140;
@@ -37,7 +35,7 @@ export function createMap(container) {
       svg.append(g);
       nodes[t.id] = { c, n };
     });
-    y += Math.ceil(row.length / per) * 120 + 30 + (ri === 0 ? 0 : 0);
+    y += Math.ceil(row.length / per) * 120 + 30;
   });
   return {
     render(state, { selected, targets = [] } = {}) {
@@ -50,7 +48,16 @@ export function createMap(container) {
       }
     },
     onTap(cb) { tapCb = cb; },
-    animate() { return new Promise((r) => setTimeout(r, 80)); },
-    focus() {}, resetView() {}, destroy() { svg.remove(); },
+    // peças que os efeitos (fx.js) usam
+    el: svg,
+    pointOf(id) {
+      const a = nodes[id].c.getBoundingClientRect();
+      const b = container.getBoundingClientRect();
+      return { x: a.x + a.width / 2 - b.x, y: a.y + a.height / 2 - b.y };
+    },
+    badgeOf: (id) => nodes[id].n,
+    wave() {}, glow() {}, fit() {}, reveal() {}, focus() {}, resetView() {},
+    crowded: false, zoom: 1, maxZoom: 4,
+    destroy() { svg.remove(); },
   };
 }

@@ -10,17 +10,14 @@
 <body>
   <div id="app" class="app"></div>
   <script type="module">
-    // ?real=engine,net,map troca os módulos falsos pelos reais (para integração).
+    // Regras reais; rede e mapa falsos. ?real=net,map usa os reais.
     import { boot } from '../js/main.js';
-    import * as DATA from '../js/map-data.js';
+    import * as engine from '../js/engine.js';
     const real = new Set((new URLSearchParams(location.search).get('real') || '').split(',').filter(Boolean));
-    const engine = real.has('engine') ? await import('../js/engine.js') : await import('./ui-stubs/engine.js');
     const net = real.has('net') ? await import('../js/net.js') : await import('./ui-stubs/net.js');
-    if (!real.has('net') && net.useEngine) net.useEngine(engine);
-    const mapMod = real.has('map') ? await import('../js/map.js') : await import('./ui-stubs/map.js');
-    const geo = real.has('map') ? await import('../js/map-geo.js') : {};
+    const { createMap } = real.has('map') ? await import('../js/map.js') : await import('./ui-stubs/map.js');
     window.__net = net;
-    window.__app = boot({ engine, net, createMap: mapMod.createMap, geo, root: document.getElementById('app') });
+    window.__app = boot({ engine, net, createMap, root: document.getElementById('app') });
   </script>
 </body>
 </html>

@@ -120,10 +120,12 @@ test('item 1: "Nova partida nesta sala" recria o jogo com os mesmos jogadores', 
   const guestBack = waitFor(guest, 'state', (st) => st.turn.phase !== 'over');
   assert.equal(host.start(), true, 'nova partida aceita depois do fim');
   assert.notEqual(host.state.turn.phase, 'over');
-  assert.equal(host.state.turn.phase, 'setup');
-  assert.deepEqual(host.state.players.map((p) => p.id), ids);
+  assert.equal(host.state.turn.phase, 'reinforce');
+  assert.equal(host.state.turn.round, 1);
+  // Os mesmos jogadores; a ordem de jogar é sorteada de novo.
+  assert.deepEqual(host.state.players.map((p) => p.id).sort(), ids.sort());
   const gs = await guestBack;
-  assert.equal(gs.turn.phase, 'setup');
+  assert.equal(gs.turn.phase, 'reinforce');
   assert.equal(guest.me, 'p2');
   guest.leave();
   host.leave();
@@ -144,7 +146,7 @@ test('itens 2 e 3: convidado sai pelo menu no meio da partida e volta ao mesmo l
     const saved = JSON.parse(mem.get(STORE_GUEST));
     assert.equal(saved.code, host.code, 'gravado depois do welcome');
     host.start();
-    await until(() => g1.state && g1.state.turn.phase === 'setup');
+    await until(() => g1.state && g1.state.turn.phase === 'reinforce');
 
     g1.leave();
     assert.deepEqual(lastRoom(), { code: host.code, name: 'Beto' }, 'sala continua salva');
@@ -155,7 +157,7 @@ test('itens 2 e 3: convidado sai pelo menu no meio da partida e volta ao mesmo l
     assert.equal(g2.me, 'p2', 'voltou ao mesmo lugar');
     assert.equal(host.lobby.players.length, 2, 'sem jogador duplicado');
     await tick(30);
-    assert.ok(g2.state && g2.state.turn.phase === 'setup', 'recebe o estado da partida');
+    assert.ok(g2.state && g2.state.turn.phase === 'reinforce', 'recebe o estado da partida');
 
     // Removido pelo anfitrião: o lugar salvo é apagado.
     const kicked = waitFor(g2, 'kicked', () => true);
@@ -229,7 +231,7 @@ test('item 5: anfitrião recusa endTurn com force vindo do convidado', async () 
   const host = await createHost({ name: 'Ana', transport: net, botDelay: 0, resume: false });
   const g = await joinRoom(host.code, { name: 'Beto', transport: net });
   host.start();
-  // O anfitrião distribui os exércitos dele até chegar a vez do convidado.
+  // O anfitrião joga (a ordem é sorteada) até chegar a vez do convidado.
   while (host.state.players[host.state.turn.idx].id === 'p1') host.send(botAction(host.state, 'p1'));
   assert.equal(host.state.players[host.state.turn.idx].id, 'p2');
   const seq = host.state.seq;
@@ -282,17 +284,18 @@ test('item 6: anfitrião sai e avisa os convidados antes de fechar', async () =>
 
 test('item 9: engine aceita só tipos próprios em objetos simples', () => {
   const st = createGame({ players: [{ id: 'p1', name: 'A' }, { id: 'p2', name: 'B' }], seed: 1 });
+  const cur = st.players[0].id;
   for (const type of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf']) {
-    assert.throws(() => applyAction(st, 'p1', { type }), /Ação desconhecida/, type);
+    assert.throws(() => applyAction(st, cur, { type }), /Ação desconhecida/, type);
   }
-  assert.throws(() => applyAction(st, 'p1', ['place']), /Ação inválida/);
-  assert.throws(() => applyAction(st, 'p1', 'place'), /Ação inválida/);
+  assert.throws(() => applyAction(st, cur, ['place']), /Ação inválida/);
+  assert.throws(() => applyAction(st, cur, 'place'), /Ação inválida/);
   class Fake { constructor() { this.type = 'place'; } }
-  assert.throws(() => applyAction(st, 'p1', new Fake()), /Ação inválida/);
+  assert.throws(() => applyAction(st, cur, new Fake()), /Ação inválida/);
   // Objeto sem protótipo (como vem de alguns parsers) continua valendo.
-  const terr = Object.keys(st.owner).find((t) => st.owner[t] === 'p1');
+  const terr = Object.keys(st.owner).find((t) => st.owner[t] === cur);
   const a = Object.assign(Object.create(null), { type: 'place', terr, n: 1 });
-  assert.equal(applyAction(st, 'p1', a).state.armies[terr], st.armies[terr] + 1);
+  assert.equal(applyAction(st, cur, a).state.armies[terr], st.armies[terr] + 1);
 });
 
 test('item 10: limites por conexão (ritmo, tamanho, hello, vagas)', async () => {
@@ -432,7 +435,7 @@ test('2ª revisão: quem saiu na tela final não entra na nova partida', async (
   const host = await createHost({ name: 'Ana', transport: net, botDelay: 0, resume: false, limits: { msgsPerSec: Infinity } });
   const g1 = await joinRoom(host.code, { name: 'Beto', transport: net });
   host.start();
-  await until(() => g1.state && g1.state.turn.phase === 'setup');
+  await until(() => g1.state && g1.state.turn.phase === 'reinforce');
   const play = (s) => s.on('state', (st) => {
     if (st.turn.phase !== 'over' && st.players[st.turn.idx].id === s.me) {
       const a = botAction(st, s.me);
@@ -441,7 +444,9 @@ test('2ª revisão: quem saiu na tela final não entra na nova partida', async (
   });
   play(host); play(g1);
   const over = waitFor(g1, 'state', (st) => st.turn.phase === 'over', 60000);
-  host.send(botAction(host.state, host.me));
+  // A ordem é sorteada: quem começa dá o primeiro lance.
+  const first = host.state.players[host.state.turn.idx].id === host.me ? host : g1;
+  first.send(botAction(first.state, first.me));
   await over;
   await tick(30);
   g1.leave();

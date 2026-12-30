@@ -54,9 +54,13 @@ const ICONS = {
   chip: `<svg ${S} viewBox="0 0 24 24"><rect x="5" y="7" width="14" height="11" rx="3"/><path d="M12 7V4M9 12h.01M15 12h.01M9.5 15h5"/></svg>`,
   swap: `<svg ${S} viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>`,
   check: `<svg ${S} viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`,
-  signal: `<svg ${S} viewBox="0 0 24 24"><path d="M5 18h.01M9 18v-4M13 18v-8M17 18V6"/></svg>`,
+  expand: `<svg ${S} viewBox="0 0 24 24"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>`,
   exit: `<svg ${S} viewBox="0 0 24 24"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M10 8l-4 4 4 4M6 12h10"/></svg>`,
   skip: `<svg ${S} viewBox="0 0 24 24"><path d="M6 6l8 6-8 6V6zM18 6v12"/></svg>`,
+  sound: `<svg ${S} viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"/></svg>`,
+  book: `<svg ${S} viewBox="0 0 24 24"><path d="M12 6.5C10 5 7.5 4.5 4 4.5v13.5c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4.5c-3.5 0-6 .5-8 2zM12 6.5V20"/></svg>`,
+  clock: `<svg ${S} viewBox="0 0 24 24"><circle cx="12" cy="12.5" r="8"/><path d="M12 8v4.5l3 1.8"/></svg>`,
+  bolt: `<svg ${S} viewBox="0 0 24 24"><path d="M13 3 5.5 13.5H12L11 21l7.5-10.5H12z"/></svg>`,
   restart: `<svg ${S} viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4h4"/></svg>`,
 };
 
@@ -91,17 +95,134 @@ export function cardSymbol(sym, size = 40) {
     return svg(`<svg ${k} class="sym sym-onda"><g stroke="currentColor" stroke-width="2.8" stroke-linecap="round" fill="none">
       <path d="M4 14c4-4 8-4 12 0s8 4 12 0 6-3 8-2"/><path d="M4 22c4-4 8-4 12 0s8 4 12 0 6-3 8-2"/><path d="M4 30c4-4 8-4 12 0s8 4 12 0 6-3 8-2"/></g></svg>`);
   }
+  if (sym === 'coringa') {
+    // Rosa dos ventos: serve para qualquer rumo.
+    return svg(`<svg ${k} class="sym sym-coringa"><path d="M20 3l4.2 12.8L37 20l-12.8 4.2L20 37l-4.2-12.8L3 20l12.8-4.2z" fill="currentColor"/>
+      <circle cx="20" cy="20" r="3.2" fill="#fff"/><path d="M8.5 8.5l4 4M31.5 8.5l-4 4M8.5 31.5l4-4M31.5 31.5l-4-4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>`);
+  }
   return svg(`<svg ${k} class="sym sym-oculta"><rect x="9" y="6" width="22" height="28" rx="4" fill="none" stroke="currentColor" stroke-width="2"/></svg>`);
 }
 
-export const SYMBOL_NAMES = { sol: 'Sol', montanha: 'Montanha', onda: 'Onda' };
+export const SYMBOL_NAMES = { sol: 'Sol', montanha: 'Montanha', onda: 'Onda', coringa: 'Coringa' };
 
-/* Dado desenhado em CSS: grade 3x3 de pontos. */
-const PIPS = { 1: [5], 2: [3, 7], 3: [3, 5, 7], 4: [1, 3, 7, 9], 5: [1, 3, 5, 7, 9], 6: [1, 3, 4, 6, 7, 9] };
-export function die(value, kind, lost = false) {
-  const d = h('span', { class: `die die-${kind}${lost ? ' is-lost' : ''}`, role: 'img', 'aria-label': `${kind === 'attack' ? 'Ataque' : 'Defesa'} ${value}` });
-  for (let i = 1; i <= 9; i++) d.append(h('i', { class: PIPS[value]?.includes(i) ? 'pip' : 'pip off' }));
-  return d;
+// Cor de texto legível sobre a cor de um jogador (o amarelo pede tinta escura).
+export function inkOn(hex) {
+  const n = parseInt(String(hex).slice(1), 16);
+  const lum = 0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255);
+  return lum > 150 ? '#2a1f00' : '#fff';
+}
+
+/* ------------------------------------------------------------------ */
+/* Mesa de dados                                                       */
+/* ------------------------------------------------------------------ */
+
+// Giro do cubo que deixa cada face de frente.
+const FACE_TURN = { 1: [0, 0], 2: [-90, 0], 3: [0, -90], 4: [0, 90], 5: [90, 0], 6: [0, 180] };
+const cubeAt = ([x, y], dx = 0, dy = 0) => `translateZ(calc(var(--die) / -2)) rotateX(${x + dx}deg) rotateY(${y + dy}deg)`;
+
+// Três dados de cada lado, em pares: o maior do ataque contra o maior da defesa, e assim por diante.
+// Estados: 'ready' (antes de rolar), 'rolling' e 'done' (pares comparados).
+function createDiceBoard() {
+  const mkDie = (kind) => {
+    const cube = h('span', { class: 'cube' }, [1, 2, 3, 4, 5, 6].map((f) => h('i', { class: `face face-${f}` })));
+    return { cube, el: h('span', { class: `die3 die3-${kind}` }, cube) };
+  };
+  const attack = [0, 1, 2].map(() => mkDie('attack'));
+  const defense = [0, 1, 2].map(() => mkDie('defense'));
+  const marks = [0, 1, 2].map(() => h('span', { class: 'pair-mark' }, icon('chevron')));
+  const lossA = h('span', { class: 'board-loss' });
+  const lossD = h('span', { class: 'board-loss' });
+  const text = h('p', { class: 'board-text', id: 'roll-text', 'aria-live': 'polite' });
+  const el = h('div', { class: 'board', id: 'roll', hidden: true },
+    h('div', { class: 'board-grid', 'aria-hidden': 'true' },
+      h('span', { class: 'board-side' }, 'Ataque'), attack.map((d) => d.el), lossA,
+      h('span'), marks, h('span'),
+      h('span', { class: 'board-side' }, 'Defesa'), defense.map((d) => d.el), lossD),
+    text);
+  let roll = null;
+  let spins = [];
+
+  const pairs = () => Math.min(roll.a.length, roll.d.length);
+  function clear(state) {
+    spins.forEach((a) => a.cancel());
+    spins = [];
+    el.hidden = false;
+    el.dataset.state = state;
+    lossA.textContent = '';
+    lossD.textContent = '';
+    for (const m of marks) m.className = 'pair-mark';
+  }
+  function setDice(list, values, count) {
+    list.forEach((d, i) => {
+      const v = values && values[i];
+      d.el.className = `${d.el.className.split(' ').slice(0, 2).join(' ')}${i >= count ? ' is-empty' : ''}${v ? '' : ' is-blank'}`;
+      if (v) d.cube.style.transform = cubeAt(FACE_TURN[v]);
+    });
+  }
+  function describe() {
+    const many = (roll.count || 1) > 1;
+    const side = (n, who) => (n ? `${who} perdeu ${n}` : `${who} sem perdas`);
+    return `${many ? `${roll.count} rolagens: ` : ''}${side(roll.lossA, 'ataque')}, ${side(roll.lossD, 'defesa')}`.replace(/^./, (c) => c.toUpperCase());
+  }
+  const board = {
+    el,
+    hide() { roll = null; clear('ready'); el.hidden = true; },
+    // Antes de rolar: quantos dados cada lado vai usar.
+    ready(a, d) {
+      roll = null;
+      clear('ready');
+      setDice(attack, null, a);
+      setDice(defense, null, d);
+      text.textContent = `${a} ${a === 1 ? 'dado' : 'dados'} contra ${d}`;
+    },
+    // Começa a rolar; os valores já estão decididos, a animação só chega neles.
+    roll(r, ms) {
+      roll = r;
+      clear('rolling');
+      setDice(attack, r.a, r.a.length);
+      setDice(defense, r.d, r.d.length);
+      text.textContent = 'Rolando…';
+      const spin = (list, values) => values.forEach((v, i) => {
+        const x = (i % 2 ? -1 : 1) * (540 + i * 90);
+        const y = (i % 2 ? 1 : -1) * (450 + i * 180);
+        spins.push(list[i].cube.animate(
+          [{ transform: cubeAt(FACE_TURN[v], x, y) }, { transform: cubeAt(FACE_TURN[v]) }],
+          { duration: ms * (0.78 + i * 0.11), easing: 'cubic-bezier(0.15, 0.6, 0.25, 1)' }));
+        spins.push(list[i].el.animate(
+          [{ transform: 'translateY(-70%) scale(1.08)' }, { transform: 'translateY(0)', offset: 0.45 }, { transform: 'translateY(-16%)', offset: 0.65 }, { transform: 'translateY(0)' }],
+          { duration: ms * (0.78 + i * 0.11), easing: 'ease-out' }));
+      });
+      spin(attack, r.a);
+      spin(defense, r.d);
+    },
+    // Dados parados: mostra quem venceu cada par.
+    reveal() {
+      if (!roll || el.dataset.state === 'done') return;
+      const r = roll;
+      clear('done');
+      const n = pairs();
+      for (let i = 0; i < 3; i++) {
+        const aWins = i < n && r.a[i] > r.d[i];
+        attack[i].el.classList.toggle('is-lost', i < n && !aWins);
+        attack[i].el.classList.toggle('is-idle', i >= n && i < r.a.length);
+        defense[i].el.classList.toggle('is-lost', i < n && aWins);
+        defense[i].el.classList.toggle('is-idle', i >= n && i < r.d.length);
+        if (i < n) marks[i].className = `pair-mark ${aWins ? 'to-attack' : 'to-defense'}`;
+      }
+      lossA.textContent = r.lossA ? `−${r.lossA}` : '';
+      lossD.textContent = r.lossD ? `−${r.lossD}` : '';
+      text.textContent = describe();
+    },
+    show(r) {
+      roll = r;
+      clear('rolling');
+      setDice(attack, r.a, r.a.length);
+      setDice(defense, r.d, r.d.length);
+      board.reveal();
+    },
+    get current() { return roll; },
+  };
+  return board;
 }
 
 function dot(color, cls = 'dot') {
@@ -147,8 +268,10 @@ function segmented(name, options, value, onChange, { disabled = false } = {}) {
         onChange(o.value);
       },
     }, o.label);
+    b.dataset.value = String(o.value);
     wrap.append(b);
   }
+  wrap.set = (v) => wrap.querySelectorAll('.seg').forEach((x) => x.setAttribute('aria-checked', String(x.dataset.value === String(v))));
   return wrap;
 }
 
@@ -175,8 +298,47 @@ const MODE_OPTIONS = [
 ];
 const MODE_HELP = {
   objetivos: 'Cada jogador recebe um objetivo secreto. Vence quem cumprir o seu primeiro.',
-  dominacao: 'Vence quem conquistar todos os 29 territórios.',
+  dominacao: 'Vence quem conquistar todos os territórios do mapa.',
 };
+
+const LIMIT_OPTIONS = [
+  { value: 0, label: 'Livre' },
+  { value: 60, label: '60 s' },
+  { value: 90, label: '90 s' },
+  { value: 120, label: '120 s' },
+];
+const LIMIT_HELP = 'Livre não tem limite. Quando o tempo acaba, a vez passa sozinha.';
+const limitLabel = (n) => (n ? `${n} segundos por turno` : 'Sem limite de tempo');
+const mapMeta = (m) => `${m.data.TERRITORIES.length} territórios em ${m.data.REGIONS.length} regiões`;
+
+// Miniatura: um contorno por região, na cor da região.
+function mapThumb(m) {
+  const box = h('span', { class: 'map-thumb', 'aria-hidden': 'true' });
+  Promise.resolve(m.loadGeo()).then((geo) => {
+    const NS = 'http://www.w3.org/2000/svg';
+    const el = document.createElementNS(NS, 'svg');
+    el.setAttribute('viewBox', geo.VIEWBOX);
+    for (const r of m.data.REGIONS) {
+      const path = document.createElementNS(NS, 'path');
+      path.setAttribute('d', m.data.TERRITORIES.filter((t) => t.region === r.id && geo.SHAPES[t.id]).map((t) => geo.SHAPES[t.id].d).join(''));
+      path.setAttribute('fill', r.tint);
+      el.append(path);
+    }
+    box.replaceChildren(el);
+  }).catch(() => { /* sem miniatura: o nome basta */ });
+  return box;
+}
+
+function mapPicker(maps, value, onChange) {
+  const wrap = h('div', { class: 'map-grid', role: 'radiogroup', 'aria-label': 'Mapa', id: 'map-picker' });
+  for (const m of maps) {
+    const b = h('button', { type: 'button', role: 'radio', class: 'map-option', 'aria-checked': String(m.id === value), 'data-map': m.id, onClick: () => { wrap.set(m.id); onChange(m.id); } },
+      mapThumb(m), h('span', { class: 'map-name' }, m.name), h('span', { class: 'map-meta' }, mapMeta(m)));
+    wrap.append(b);
+  }
+  wrap.set = (id) => wrap.querySelectorAll('.map-option').forEach((x) => x.setAttribute('aria-checked', String(x.dataset.map === id)));
+  return wrap;
+}
 
 /* ------------------------------------------------------------------ */
 /* Toasts                                                              */
@@ -240,7 +402,7 @@ export function sheetIsOpen(cls) {
 /* Tela: Início                                                        */
 /* ------------------------------------------------------------------ */
 
-export function renderHome(root, { name, resume, onName, onCreate, onJoin, onLocal, onBots, onResume }) {
+export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin, onLocal, onBots, onResume, onRules }) {
   const nameInput = h('input', {
     id: 'home-name', class: 'input', type: 'text', maxlength: '16', autocomplete: 'nickname',
     autocapitalize: 'words', spellcheck: 'false', placeholder: 'Como quer ser chamado', value: name || '',
@@ -270,7 +432,7 @@ export function renderHome(root, { name, resume, onName, onCreate, onJoin, onLoc
       h('div', { class: 'home-brand' },
         brandMark(),
         h('h1', { class: 'home-title' }, 'Conquista das Américas'),
-        h('p', { class: 'home-lede' }, 'Estratégia por turnos do Alasca à Patagônia. Jogue com amigos pelo celular ou PC, cada um no seu aparelho.')),
+        h('p', { class: 'home-lede' }, 'Estratégia por turnos, com exércitos, dados e objetivos secretos. Jogue com amigos pelo celular ou PC, cada um no seu aparelho.')),
       resume ? h('button', { type: 'button', class: 'resume', id: 'btn-resume', onClick: () => onResume(resume) },
         h('span', { class: 'resume-text' },
           h('span', { class: 'resume-title' }, 'Voltar para a sala ', h('strong', null, resume.code)),
@@ -287,8 +449,9 @@ export function renderHome(root, { name, resume, onName, onCreate, onJoin, onLoc
         h('p', { class: 'group-note' }, 'Jogar neste aparelho funciona sem outras pessoas.'),
         h('div', { class: 'list' },
           row('device', 'Jogar neste aparelho', 'De 2 a 6 pessoas passando o mesmo aparelho', () => onLocal(getName()), 'btn-local'),
-          row('chip', 'Contra o computador', 'Você contra 1 a 5 adversários automáticos', () => onBots(getName()), 'btn-bots'))),
-      h('p', { class: 'home-foot' }, 'Jogo original. Mapa com 29 territórios em 5 regiões.'))));
+          row('chip', 'Contra o computador', 'Você contra 1 a 5 adversários automáticos', () => onBots(getName()), 'btn-bots'),
+          row('book', 'Como jogar', 'As regras em dois minutos', onRules, 'btn-rules'))),
+      h('p', { class: 'home-foot' }, `Jogo original. ${maps.length > 1 ? 'Mapas' : 'Mapa'}: ${maps.map((m) => m.name).join(', ')}.`))));
 }
 
 /* ------------------------------------------------------------------ */
@@ -342,8 +505,9 @@ export function renderJoin(root, { code = '', name = '', onBack, onSubmit, onNam
 /* Tela: configuração do modo local (mesmo aparelho / contra bots)     */
 /* ------------------------------------------------------------------ */
 
-export function renderLocalSetup(root, { vsBots, name = '', colors, onBack, onStart }) {
+export function renderLocalSetup(root, { vsBots, name = '', colors, maps, mapId = maps[0].id, onBack, onStart }) {
   let mode = 'objetivos';
+  let turnLimit = 0;
   const names = vsBots ? [name || 'Você'] : [name || '', ''];
   let bots = vsBots ? 2 : 0;
   const list = h('div', { class: 'list players-edit' });
@@ -373,7 +537,7 @@ export function renderLocalSetup(root, { vsBots, name = '', colors, onBack, onSt
     const minBots = vsBots ? 1 : 0;
     botStepper?.setMax(maxBots);
     botStepper?.setMin(minBots);
-    countNote.textContent = `${total()} de 6 jogadores no total.`;
+    countNote.textContent = `${total()} de 6 jogadores no total.${total() === 2 ? ' O jogo fica melhor com 3 ou mais.' : ''}`;
   }
   botStepper = stepper('computadores', bots, vsBots ? 1 : 0, 6 - names.length, (v) => { bots = v; draw(); });
   draw();
@@ -382,7 +546,7 @@ export function renderLocalSetup(root, { vsBots, name = '', colors, onBack, onSt
   const go = button(vsBots ? 'Começar partida' : 'Começar', (e) => {
     const finalNames = names.map((n, i) => n.trim() || `Jogador ${i + 1}`);
     if (finalNames.length + bots < 2) { toast('São precisos pelo menos 2 jogadores.', 'error'); return; }
-    onStart({ names: finalNames, bots, mode }, e.currentTarget);
+    onStart({ names: finalNames, bots, mode, mapId, turnLimit }, e.currentTarget);
   }, { variant: 'primary', cls: 'btn-lg btn-block', attrs: { id: 'btn-local-start' } });
 
   root.replaceChildren(screen('screen-form',
@@ -401,6 +565,13 @@ export function renderLocalSetup(root, { vsBots, name = '', colors, onBack, onSt
           botStepper.el),
         countNote),
       h('section', { class: 'stack' },
+        h('h2', { class: 'section-title' }, 'Mapa'),
+        mapPicker(maps, mapId, (v) => { mapId = v; })),
+      h('section', { class: 'stack' },
+        h('h2', { class: 'section-title' }, 'Tempo por turno'),
+        segmented('Tempo por turno', LIMIT_OPTIONS, turnLimit, (v) => { turnLimit = v; }),
+        h('p', { class: 'muted small' }, LIMIT_HELP)),
+      h('section', { class: 'stack' },
         h('h2', { class: 'section-title' }, 'Modo de vitória'),
         segmented('Modo de vitória', MODE_OPTIONS, mode, (v) => { mode = v; modeHelp.textContent = MODE_HELP[v]; }),
         modeHelp),
@@ -413,10 +584,12 @@ export function renderLocalSetup(root, { vsBots, name = '', colors, onBack, onSt
 /* ------------------------------------------------------------------ */
 
 export function renderLobby(root, h0) {
-  const { code, link, canShare, onBack, onCopy, onShare, onAddBot, onRemove, onMode, onStart, onReconnect } = h0;
+  const { code, link, canShare, onBack, onCopy, onShare, maps, onAddBot, onRemove, onMode, onMap, onLimit, onRules, onStart, onReconnect } = h0;
   const players = h('ul', { class: 'list lobby-players', id: 'lobby-players' });
   const count = h('span', { class: 'muted' });
-  const modeSlot = h('div', { class: 'stack' });
+  const options = h('div', { class: 'stack-lg', id: 'lobby-options' });
+  let controls = null; // seletores do anfitrião, criados uma vez
+  let shownOptions = null;
   const footer = h('div', { class: 'lobby-foot' });
   const status = h('span', { class: 'status-inline' });
   const reconnectBtn = button('Reconectar', () => onReconnect && onReconnect(), { variant: 'secondary', cls: 'btn-sm', iconName: 'restart', attrs: { id: 'btn-reconnect-lobby', hidden: true } });
@@ -440,7 +613,8 @@ export function renderLobby(root, h0) {
         h('div', { class: 'row-between' }, h('h2', { class: 'section-title' }, 'Jogadores'), count),
         players,
         botBtn),
-      modeSlot,
+      options,
+      button('Como jogar', onRules, { variant: 'ghost', iconName: 'book', attrs: { id: 'btn-rules' } }),
       statusBox),
     footer));
 
@@ -462,19 +636,35 @@ export function renderLobby(root, h0) {
       }));
       botBtn.hidden = !isHost || ps.length >= 6;
       const mode = lobby?.mode || 'objetivos';
+      const map = maps.find((m) => m.id === lobby?.mapId) || maps[0];
+      const limit = lobby?.turnLimit || 0;
+      const section = (title, ...kids) => h('section', { class: 'stack' }, h('h2', { class: 'section-title' }, title), ...kids);
       if (isHost) {
-        if (!modeSlot.dataset.host || modeSlot.dataset.mode !== mode) {
-          modeSlot.dataset.host = '1';
-          modeSlot.dataset.mode = mode;
-          const help = h('p', { class: 'muted small' }, MODE_HELP[mode]);
-          modeSlot.replaceChildren(h('h2', { class: 'section-title' }, 'Modo de vitória'),
-            segmented('Modo de vitória', MODE_OPTIONS, mode, (v) => { help.textContent = MODE_HELP[v]; modeSlot.dataset.mode = v; onMode(v); }),
-            help);
+        if (!controls) {
+          controls = {
+            map: mapPicker(maps, map.id, onMap),
+            limit: segmented('Tempo por turno', LIMIT_OPTIONS, limit, onLimit),
+            mode: segmented('Modo de vitória', MODE_OPTIONS, mode, onMode),
+            help: h('p', { class: 'muted small' }),
+          };
+          options.replaceChildren(
+            section('Mapa', controls.map),
+            section('Tempo por turno', controls.limit, h('p', { class: 'muted small' }, LIMIT_HELP)),
+            section('Modo de vitória', controls.mode, controls.help));
         }
-      } else {
-        modeSlot.dataset.host = '';
-        modeSlot.replaceChildren(h('h2', { class: 'section-title' }, 'Modo de vitória'),
-          h('p', { class: 'mode-readonly' }, h('strong', null, mode === 'dominacao' ? 'Dominação' : 'Objetivos'), ' · ', MODE_HELP[mode]));
+        controls.map.set(map.id);
+        controls.limit.set(limit);
+        controls.mode.set(mode);
+        controls.help.textContent = MODE_HELP[mode];
+      } else if (shownOptions !== `${map.id}:${limit}:${mode}`) {
+        shownOptions = `${map.id}:${limit}:${mode}`;
+        options.replaceChildren(section('Partida',
+          h('div', { class: 'match-info' }, mapThumb(map),
+            h('div', null,
+              h('p', { class: 'match-map' }, map.name),
+              h('p', { class: 'muted small' }, mapMeta(map)),
+              h('p', { class: 'muted small' }, limitLabel(limit)))),
+          h('p', { class: 'mode-readonly' }, h('strong', null, mode === 'dominacao' ? 'Dominação' : 'Objetivos'), ' · ', MODE_HELP[mode])));
       }
       status.textContent = statusText || '';
       status.hidden = !statusText;
@@ -483,6 +673,7 @@ export function renderLobby(root, h0) {
       if (isHost) {
         const ok = ps.length >= 2;
         footer.replaceChildren(...[
+          ps.length === 2 ? h('p', { class: 'foot-hint' }, 'Dá para jogar com 2, mas fica melhor com 3 ou mais.') : null,
           ok ? null : h('p', { class: 'foot-hint' }, 'São precisos pelo menos 2 jogadores. Convide alguém ou adicione o computador.'),
           button('Começar partida', onStart, { variant: 'primary', cls: 'btn-lg btn-block', disabled: !ok, attrs: { id: 'btn-start' } })].filter(Boolean));
       } else {
@@ -510,13 +701,17 @@ export function renderMessage(root, { title, text, action, onAction }) {
 /* ------------------------------------------------------------------ */
 
 export function createGameScreen(root, cb) {
-  const mapEl = h('div', { id: 'map', class: 'map', 'aria-label': 'Mapa das Américas' });
+  const mapEl = h('div', { id: 'map', class: 'map', 'aria-label': 'Mapa' });
   const turnDot = dot('#999', 'dot');
   const turnName = h('span', { class: 'turn-name' });
   const turnMeta = h('span', { class: 'turn-meta' });
   const statusDot = h('span', { class: 'conn', role: 'img' });
   const statusText = h('span', { class: 'conn-text' });
   let metaText = '';
+  const paintMeta = () => {
+    const [phase, round] = metaText.split(' · ');
+    turnMeta.replaceChildren(phase, round ? h('span', { class: 'turn-round' }, ` · ${round}`) : '');
+  };
   const cardsBtn = iconButton('cards', 'Cartas', () => cb.onCards(), { class: 'hud-btn', badge: '0', attrs: { id: 'btn-cards' } });
   const missionBtn = iconButton('flag', 'Meu objetivo', () => cb.onMission(), { class: 'hud-btn', attrs: { id: 'btn-mission' } });
   const logBtn = iconButton('history', 'Histórico', () => cb.onLog(), { class: 'hud-btn', attrs: { id: 'btn-log' } });
@@ -526,20 +721,37 @@ export function createGameScreen(root, cb) {
   const offlineBar = h('div', { class: 'hud-offline', hidden: true, role: 'status' },
     h('span', { class: 'hud-offline-text' }, 'Sem conexão com a sala.'), reconnectBtn);
 
+  const clockText = h('span', { class: 'clock-n' });
+  const clock = h('span', { class: 'clock', id: 'clock', role: 'timer', hidden: true }, icon('clock'), clockText);
+  let clockTimer = null;
+  const score = h('ul', { class: 'score', id: 'score', 'aria-label': 'Placar: territórios e exércitos' });
+  let scoreKey = null;
+  const banner = h('div', { class: 'banner', id: 'banner', 'aria-live': 'polite' });
+
   const topbar = h('header', { class: 'hud-top' },
     h('div', { class: 'hud-turn', 'aria-live': 'polite' },
       turnDot,
       h('span', { class: 'hud-turn-text' }, turnName, h('span', { class: 'turn-meta-line' }, turnMeta, statusText))),
+    clock,
     h('div', { class: 'hud-actions' }, h('span', { class: 'conn-wrap' }, statusDot), missionBtn, cardsBtn, logBtn, menuBtn),
+    score,
     offlineBar);
 
-  const panel = h('section', { class: 'hud-panel', id: 'panel', 'aria-live': 'polite' });
+  const board = createDiceBoard();
+  const panelHead = h('div', { class: 'panel-part' });
+  const panelBody = h('div', { class: 'panel-part' });
+  // A mesa de dados fica sempre no mesmo lugar do painel: trocar o resto não corta a rolagem.
+  const panel = h('section', { class: 'hud-panel', id: 'panel' }, panelHead, board.el, panelBody);
   const overlay = h('div', { class: 'handoff', hidden: true });
 
-  root.replaceChildren(h('main', { class: 'screen screen-game' }, mapEl, topbar, panel, overlay));
+  root.replaceChildren(h('main', { class: 'screen screen-game' }, mapEl, banner, topbar, panel, overlay));
 
   // Publica no contêiner do mapa quanto da tela o HUD cobre (para o map.js enquadrar o mapa):
   // --hud-top / --hud-bottom em px e o atributo data-hud-insets="top,right,bottom,left".
+  // Dentro de um turno a altura reservada ao painel só cresce, para o mapa não ficar pulando.
+  // Quando os outros jogam, o espaço da mesa de dados já fica reservado.
+  let panelReserve = 0;
+  const boardRoom = () => (panel.classList.contains('is-watching') && board.el.hidden ? 180 : 0);
   const publishInsets = () => {
     const vw = window.innerWidth;
     const top = Math.round(topbar.getBoundingClientRect().bottom);
@@ -547,10 +759,13 @@ export function createGameScreen(root, cb) {
     const vh = window.innerHeight;
     // painel largo ou tela em retrato: o painel tira espaço de baixo; em paisagem com cartão flutuante, da esquerda
     const fromBottom = pr.width > vw * 0.7 || vh >= vw;
-    const bottom = fromBottom ? Math.max(0, Math.round(vh - pr.top)) : 0;
+    if (fromBottom) panelReserve = Math.min(Math.max(panelReserve, Math.round(vh - pr.top) + boardRoom()), Math.round(vh * 0.55));
+    const bottom = fromBottom ? panelReserve : 0;
     const left = fromBottom ? 0 : Math.round(pr.right);
-    // tela larga (PC): sobra espaço dos dois lados, então o mapa fica no centro
-    const right = left && vw - 2 * left >= vh * 0.6 ? left : 0;
+    // tela larga (PC): mapa em pé fica no centro; mapa deitado (Mundo) usa todo o espaço ao lado do painel
+    const vb = mapEl.querySelector('svg')?.viewBox.baseVal;
+    const wide = !!vb && vb.width > vb.height * 1.2;
+    const right = left && !wide && vw - 2 * left >= vh * 0.6 ? left : 0;
     mapEl.style.setProperty('--hud-top', `${top}px`);
     mapEl.style.setProperty('--hud-bottom', `${bottom}px`);
     mapEl.style.setProperty('--hud-left', `${left}px`);
@@ -571,39 +786,27 @@ export function createGameScreen(root, cb) {
   function setPanel(model) {
     const key = JSON.stringify(model);
     if (key === lastKey) return;
-    const prevKind = lastKey ? JSON.parse(lastKey).kind : null;
     lastKey = key;
-    panel.className = `hud-panel panel-${model.kind}${model.compact ? ' is-compact' : ''}`;
-    panel.replaceChildren(...buildPanel(model, prevKind).filter(Boolean));
+    panel.className = `hud-panel panel-${model.kind}${model.compact ? ' is-compact' : ''}${model.watching ? ' is-watching' : ''}`;
+    const { head = [], body = [] } = buildPanel(model);
+    panelHead.replaceChildren(...head.filter(Boolean));
+    panelBody.replaceChildren(...body.filter(Boolean));
+    const b = model.board;
+    if (!b) board.hide();
+    else if (b.roll) {
+      const cur = board.current;
+      if (!cur || JSON.stringify(cur) !== JSON.stringify(b.roll)) board.show(b.roll);
+    } else board.ready(b.a, b.d);
   }
 
-  function rollView(r) {
-    if (!r) return null;
-    const lossA = r.lossA || 0;
-    const lossD = r.lossD || 0;
-    const aSorted = [...r.a].sort((x, y) => y - x);
-    const dSorted = [...r.d].sort((x, y) => y - x);
-    // marca como "perdido" o dado que perdeu a comparação em cada par
-    const pairs = Math.min(aSorted.length, dSorted.length);
-    const aLost = aSorted.map((v, i) => i < pairs && v <= dSorted[i]);
-    const dLost = dSorted.map((v, i) => i < pairs && aSorted[i] > v);
-    const parts = [];
-    parts.push(lossA ? `Ataque perdeu ${lossA}` : 'Ataque sem perdas');
-    parts.push(lossD ? `defesa perdeu ${lossD}` : 'defesa sem perdas');
-    return h('div', { class: 'roll', id: 'roll' },
-      h('div', { class: 'roll-dice' },
-        h('span', { class: 'dice-group' }, aSorted.map((v, i) => die(v, 'attack', aLost[i]))),
-        h('span', { class: 'roll-vs' }, 'contra'),
-        h('span', { class: 'dice-group' }, dSorted.map((v, i) => die(v, 'defense', dLost[i])))),
-      h('p', { class: 'roll-text' }, r.title ? h('strong', null, r.title, ' ') : null, parts.join(', ') + '.'));
-  }
-
-  function terrLine(from, to) {
+  function terrLine(from, to, onClear) {
+    const end = (t) => h('span', { class: 'route-end' }, h('span', { class: 'route-n', style: `background:${t.color};color:${inkOn(t.color)}` }, t.armies), h('span', { class: 'route-name' }, t.name));
     return h('div', { class: 'route' },
-      h('span', { class: 'route-end' }, dot(from.color, 'dot'), h('span', { class: 'route-name' }, from.name), h('span', { class: 'route-n' }, from.armies)),
+      end(from),
       icon('arrow', 'icon route-arrow'),
-      to ? h('span', { class: 'route-end' }, dot(to.color, 'dot'), h('span', { class: 'route-name' }, to.name), h('span', { class: 'route-n' }, to.armies))
-        : h('span', { class: 'route-end route-empty' }, 'escolha no mapa'));
+      to ? end(to)
+        : h('span', { class: 'route-end route-empty' }, 'escolha no mapa'),
+      onClear ? iconButton('close', 'Trocar origem', onClear, { class: 'btn-icon-quiet', attrs: { id: 'btn-clear' } }) : null);
   }
 
   function sliderBlock(min, max, initial, label) {
@@ -637,13 +840,14 @@ export function createGameScreen(root, cb) {
     ui.slider = null;
     switch (m.kind) {
       case 'wait':
-        return [h('div', { class: 'wait' },
-          dot(m.color, 'dot dot-lg'),
-          h('div', null,
-            h('p', { class: 'wait-title' }, m.isBot ? `${m.name} está jogando` : `Vez de ${m.name}`),
-            h('p', { class: 'wait-sub' }, m.sub)),
-          m.thinking ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : null),
-          rollView(m.roll)];
+        return {
+          head: [h('div', { class: 'wait' },
+            dot(m.color, 'dot dot-lg'),
+            h('div', null,
+              h('p', { class: 'wait-title' }, m.isBot ? `${m.name} está jogando` : `Vez de ${m.name}`),
+              h('p', { class: 'wait-sub' }, m.rollTitle || m.sub)),
+            m.isBot ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : null)],
+        };
 
       case 'place': {
         const els = [];
@@ -651,11 +855,12 @@ export function createGameScreen(root, cb) {
           h('div', { class: 'big-count' },
             h('span', { class: 'big-num', id: 'to-place' }, m.toPlace),
             h('span', { class: 'big-label' }, m.toPlace === 1 ? 'exército para colocar' : 'exércitos para colocar')),
-          m.showCards ? h('button', { type: 'button', class: `chip-btn${m.mustTrade ? ' is-warn' : ''}`, id: 'btn-panel-cards', onClick: () => cb.onCards() },
-            icon('cards'), h('span', null, 'Cartas'), h('span', { class: 'chip-count' }, m.cardsCount)) : null));
-        if (m.detail) {
-          els.push(h('p', { class: 'calc', id: 'reinf-detail' },
-            m.detail.map((d, i) => [i ? h('span', { class: 'calc-sep', 'aria-hidden': 'true' }, '+') : null, h('span', { class: 'calc-item' }, h('strong', null, d.n), ' ', d.label)])));
+          h('button', { type: 'button', class: `chip-btn${m.mustTrade ? ' is-warn' : m.canTrade ? ' is-ready' : ''}`, id: 'btn-panel-cards', onClick: () => cb.onCards() },
+            icon('cards'), h('span', null, m.canTrade ? 'Trocar' : 'Cartas'), h('span', { class: 'chip-count' }, m.cardsCount))));
+        if (m.regional.length) {
+          els.push(h('ul', { class: 'quota', id: 'reinf-detail' },
+            h('li', { class: `quota-item${m.free ? '' : ' is-spent'}` }, h('strong', null, m.free), ' em qualquer território'),
+            m.regional.map((r) => h('li', { class: 'quota-item is-locked' }, h('strong', null, r.n), ` só em ${r.name}`))));
         }
         if (m.mustTrade) {
           els.push(h('div', { class: 'notice notice-warn', id: 'must-trade' },
@@ -665,82 +870,136 @@ export function createGameScreen(root, cb) {
           els.push(h('div', { class: 'last-terr', id: 'last-terr' },
             h('span', { class: 'last-name' }, dot(m.last.color, 'dot'), h('span', null, m.last.name), h('strong', { class: 'last-n' }, m.last.armies)),
             h('span', { class: 'last-actions' },
-              button('+5', () => cb.onPlaceBulk(5), { variant: 'secondary', cls: 'btn-sm', disabled: m.toPlace < 2, attrs: { id: 'btn-plus5', 'aria-label': `Colocar mais 5 em ${m.last.name}` } }),
-              button('Tudo', () => cb.onPlaceBulk('all'), { variant: 'secondary', cls: 'btn-sm', disabled: m.toPlace < 1, attrs: { id: 'btn-all', 'aria-label': `Colocar tudo em ${m.last.name}` } }))));
+              button('+5', () => cb.onPlaceBulk(5), { variant: 'secondary', cls: 'btn-sm', disabled: m.last.room < 2, attrs: { id: 'btn-plus5', 'aria-label': `Colocar mais 5 em ${m.last.name}` } }),
+              button('Tudo', () => cb.onPlaceBulk('all'), { variant: 'secondary', cls: 'btn-sm', disabled: m.last.room < 1, attrs: { id: 'btn-all', 'aria-label': `Colocar tudo que cabe em ${m.last.name}` } }))));
         } else {
-          els.push(h('p', { class: 'hint' }, 'Toque num território seu. Cada toque soma 1 exército.'));
+          els.push(h('p', { class: 'hint' }, m.firstRound
+            ? 'Primeira rodada: cada um só coloca exércitos. Toque num território seu para somar 1.'
+            : 'Toque num território seu. Cada toque soma 1 exército.'));
         }
-        return els;
+        return { head: els };
       }
 
       case 'attack': {
-        const els = [];
+        const end = button('Encerrar', () => cb.onEndAttack(), { variant: 'quiet', attrs: { id: 'btn-end-attack', 'aria-label': 'Encerrar ataques' } });
         if (!m.from) {
-          els.push(h('p', { class: 'panel-title' }, 'Ataque'));
-          els.push(h('p', { class: 'hint' }, m.noSources ? 'Nenhum território seu tem 2 ou mais exércitos ao lado de um inimigo.' : 'Toque num território seu com 2 ou mais exércitos para atacar a partir dele.'));
-        } else {
-          els.push(terrLine(m.from, m.to));
-          if (!m.to) {
-            els.push(h('p', { class: 'hint' }, m.targetsCount ? 'Os alvos possíveis estão destacados no mapa.' : 'Esse território não tem vizinhos inimigos. Escolha outro.'));
-          } else {
-            const cur = Math.min(m.dice, m.maxDice);
-            ui.dice = cur;
-            els.push(h('div', { class: 'dice-pick' },
-              h('span', { class: 'dice-pick-label', id: 'dice-label' }, 'Dados'),
-              segmented('Quantidade de dados', Array.from({ length: m.maxDice }, (_, i) => ({ value: i + 1, label: String(i + 1) })), cur, (v) => { ui.dice = v; cb.onDice(v); })));
-            els.push(h('div', { class: 'btn-row' },
-              button('Atacar', () => cb.onAttack(ui.dice), { variant: 'danger', cls: 'btn-lg', attrs: { id: 'btn-attack' } }),
-              button('Ataque rápido', () => cb.onBlitz(ui.dice), { variant: 'secondary', cls: 'btn-lg', attrs: { id: 'btn-blitz' } })));
-          }
+          return {
+            head: [h('div', { class: 'row-between' }, h('p', { class: 'panel-title' }, 'Ataque'), end),
+              h('p', { class: 'hint' }, m.noSources ? 'Nenhum território seu tem 2 ou mais exércitos ao lado de um inimigo.' : 'Toque num território seu com 2 ou mais exércitos.')],
+          };
         }
-        const r = rollView(m.roll);
-        if (r) els.push(r);
-        els.push(h('div', { class: 'panel-foot' },
-          m.from ? button('Trocar origem', () => cb.onClear(), { variant: 'ghost', cls: 'btn-sm' }) : h('span'),
-          button('Encerrar ataques', () => cb.onEndAttack(), { variant: 'quiet', cls: 'btn-sm', iconName: 'skip', attrs: { id: 'btn-end-attack' } })));
-        return els;
+        const head = [terrLine(m.from, m.to, () => cb.onClear())];
+        if (!m.to) {
+          return { head: [...head, h('div', { class: 'row-between' }, h('p', { class: 'hint' }, m.targetsCount ? 'Agora toque num alvo destacado.' : 'Sem vizinhos inimigos aqui. Escolha outro.'), end)] };
+        }
+        ui.dice = m.dice;
+        const pct = Math.round(m.chance * 100);
+        const pctText = m.chance > 0 && pct < 1 ? '<1%' : m.chance < 1 && pct > 99 ? '>99%' : `${pct}%`;
+        return {
+          head,
+          body: [
+            h('div', { class: 'odds-row' },
+              h('div', { class: 'dice-pick' },
+                h('span', { class: 'dice-pick-label' }, 'Dados'),
+                segmented('Quantidade de dados', Array.from({ length: m.maxDice }, (_, i) => ({ value: i + 1, label: String(i + 1) })), m.dice, (v) => { ui.dice = v; cb.onDice(v); })),
+              h('p', { class: `odds ${m.chance >= 0.6 ? 'is-good' : m.chance < 0.4 ? 'is-bad' : ''}`, id: 'odds' }, h('strong', null, pctText), ' de chance de conquistar')),
+            h('div', { class: 'btn-row btn-row-3' },
+              button('Atacar', () => cb.onAttack(ui.dice), { variant: 'danger', attrs: { id: 'btn-attack' } }),
+              button('Até o fim', () => cb.onBlitz(ui.dice), { variant: 'secondary', attrs: { id: 'btn-blitz', 'aria-label': 'Atacar até conquistar ou ficar com 1 exército' } }),
+              end)],
+        };
       }
 
       case 'occupy':
-        return [
-          h('p', { class: 'panel-title' }, `${m.to.name} conquistado`),
-          h('p', { class: 'hint' }, `Quantos exércitos passam de ${m.from.name} para ${m.to.name}?`),
-          sliderBlock(m.min, m.max, m.max, 'exércitos'),
-          button('Confirmar', () => cb.onOccupy(ui.slider.value), { variant: 'primary', cls: 'btn-lg btn-block', attrs: { id: 'btn-occupy' } }),
-        ];
+        return {
+          head: [h('p', { class: 'panel-title' }, `${m.to.name} é seu`),
+            h('p', { class: 'hint' }, `Quantos exércitos entram, vindos de ${m.from.name}?`)],
+          body: [h('div', { class: 'occupy-row' }, Array.from({ length: m.max - m.min + 1 }, (_, i) => m.min + i).map((n) => button(String(n), () => cb.onOccupy(n), {
+            variant: n === m.max ? 'primary' : 'secondary', cls: 'btn-lg', attrs: { id: `btn-occupy-${n}`, 'aria-label': `Passar ${n}` },
+          })))],
+        };
 
       case 'move': {
-        const els = [];
+        const end = button('Encerrar turno', () => cb.onEndTurn(), { variant: m.to ? 'quiet' : 'primary', attrs: { id: 'btn-end-turn' } });
         if (!m.from) {
-          els.push(h('p', { class: 'panel-title' }, 'Movimento'));
-          els.push(h('p', { class: 'hint' }, m.firstRound
-            ? 'Rodada 1: sem ataques. Você pode fazer um movimento ou encerrar o turno.'
-            : 'Um movimento por turno. Toque no território de onde os exércitos saem.'));
-        } else {
-          els.push(terrLine(m.from, m.to));
-          if (!m.to) els.push(h('p', { class: 'hint' }, m.targetsCount ? 'Toque no destino destacado no mapa.' : 'Não há destino ligado a este território. Escolha outro.'));
-          else {
-            els.push(sliderBlock(1, m.max, Math.max(1, Math.floor(m.max / 2)), 'exércitos'));
-            els.push(button('Mover', () => cb.onMove(ui.slider.value), { variant: 'primary', cls: 'btn-lg btn-block', attrs: { id: 'btn-move' } }));
-          }
+          return {
+            head: [h('p', { class: 'panel-title' }, 'Movimento'),
+              h('p', { class: 'hint' }, m.anySource
+                ? 'Leve exércitos para territórios vizinhos seus, quantas vezes quiser. Cada exército anda uma vez por turno.'
+                : 'Nenhum exército pode andar agora.'),
+              end],
+          };
         }
-        els.push(h('div', { class: 'panel-foot' },
-          m.from ? button('Trocar origem', () => cb.onClear(), { variant: 'ghost', cls: 'btn-sm' }) : h('span'),
-          button(m.to ? 'Encerrar sem mover' : 'Encerrar turno', () => cb.onEndTurn(), { variant: 'quiet', cls: 'btn-sm', iconName: 'skip', attrs: { id: 'btn-end-turn' } })));
-        return els;
+        const head = [terrLine(m.from, m.to, () => cb.onClear())];
+        if (!m.to) {
+          return { head: [...head, h('p', { class: 'hint' }, m.targetsCount ? `${m.max === 1 ? '1 exército pode' : `${m.max} exércitos podem`} sair daqui. Toque no vizinho de destino.` : 'Sem território seu ao lado. Escolha outro.'), end] };
+        }
+        return {
+          head: [...head,
+            sliderBlock(1, m.max, m.max, m.max === 1 ? 'exército' : 'exércitos'),
+            h('div', { class: 'btn-row' }, end, button('Mover', () => cb.onMove(ui.slider.value), { variant: 'primary', attrs: { id: 'btn-move' } }))],
+        };
       }
       default:
-        return [h('p', { class: 'hint' }, m.text || '')];
+        return { head: [h('p', { class: 'hint' }, m.text || '')] };
     }
   }
 
   return {
     mapEl,
+    board,
+    // Turno novo: o painel volta a reservar só a altura que usa.
+    newTurn() { panelReserve = 0; requestAnimationFrame(publishInsets); },
+    // Abre a mesa antes de a rolagem começar e resolve quando o mapa já se ajustou à altura do painel
+    // (a seta e as tropas são desenhadas nas posições finais).
+    openBoard(roll, title) {
+      const sub = panelHead.querySelector('.wait-sub');
+      if (sub && title) sub.textContent = title;
+      if (board.el.hidden) board.ready(roll.a.length, roll.d.length);
+      publishInsets();
+      return Promise.resolve();
+    },
+    setScore(rows) {
+      const key = JSON.stringify(rows);
+      if (key === scoreKey) return;
+      scoreKey = key;
+      score.replaceChildren(...rows.map((r) => h('li', { class: `score-item${r.current ? ' is-current' : ''}${r.alive ? '' : ' is-out'}`, 'aria-label': `${r.name}: ${r.alive ? `${r.terr} territórios, ${r.armies} exércitos, ${r.cards} cartas` : 'fora do jogo'}` },
+        h('span', { class: 'score-dot', style: { background: r.color, color: inkOn(r.color) }, 'aria-hidden': 'true' }, (/ (\d)$/.exec(r.name) || [0, (r.name || '?').trim().charAt(0).toUpperCase()])[1]),
+        h('span', { class: 'score-n', 'aria-hidden': 'true' }, r.alive ? r.terr : 'fora'),
+        r.alive ? h('span', { class: 'score-sub', 'aria-hidden': 'true' }, r.armies) : null)));
+    },
+    // deadline: horário local (ms) em que o turno acaba, ou null.
+    setClock(deadline) {
+      clearInterval(clockTimer);
+      clock.hidden = !deadline;
+      topbar.classList.toggle('has-clock', !!deadline);
+      if (!deadline) return;
+      const tick = () => {
+        const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        clockText.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+        clock.classList.toggle('is-low', left <= 10);
+        if (!left) clearInterval(clockTimer);
+      };
+      tick();
+      clockTimer = setInterval(tick, 250);
+    },
+    // Aviso grande e breve no meio do mapa; não recebe toque.
+    showBanner(textValue, color) {
+      const b = h('div', { class: 'banner-card' }, dot(color, 'dot dot-lg'), h('span', null, textValue));
+      banner.replaceChildren(b);
+      const a = b.animate([
+        { opacity: 0, transform: 'translateY(10px) scale(0.94)' },
+        { opacity: 1, transform: 'none', offset: 0.14, easing: 'linear' },
+        { opacity: 1, transform: 'none', offset: 0.8 },
+        { opacity: 0, transform: 'translateY(-8px)' },
+      ], { duration: 1500, easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)', fill: 'both' });
+      a.finished.then(() => b.remove()).catch(() => {});
+    },
     setTop({ name, color, meta }) {
       turnDot.style.background = color;
       turnName.textContent = name;
       metaText = meta;
-      turnMeta.textContent = meta;
+      paintMeta();
       turnMeta.hidden = !!statusText.textContent;
     },
     setButtons({ cards, showCards, showMission }) {
@@ -760,7 +1019,7 @@ export function createGameScreen(root, cb) {
       statusDot.title = label;
       statusText.textContent = s === 'online' ? '' : label;
       turnMeta.hidden = s !== 'online';
-      turnMeta.textContent = metaText;
+      paintMeta();
       offlineBar.hidden = !(s === 'offline' && typeof cb.onReconnect === 'function');
     },
     setPanel,
@@ -781,6 +1040,7 @@ export function createGameScreen(root, cb) {
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      clearInterval(clockTimer);
       if (ro) ro.disconnect();
       ro = null;
       window.removeEventListener('resize', publishInsets);
@@ -792,47 +1052,85 @@ export function createGameScreen(root, cb) {
 /* Conteúdo das folhas do jogo                                          */
 /* ------------------------------------------------------------------ */
 
-export function cardsSheet({ cards, value, canTrade, mustTrade, reason, onTrade }) {
-  const selected = new Set();
+// cards: [{ name, sym, mine }]; isValid(indices) e suggestion vêm das regras (engine).
+export function cardsSheet({ cards, value, canTrade, mustTrade, reason, suggestion, isValid, onTrade }) {
+  const selected = new Set(canTrade && suggestion ? suggestion : []);
   const grid = h('div', { class: 'card-grid', role: 'group', 'aria-label': 'Suas cartas' });
-  const status = h('p', { class: 'muted small', 'aria-live': 'polite' });
+  const status = h('p', { class: 'muted small', 'aria-live': 'polite', id: 'trade-status' });
   const tradeBtn = button(`Trocar por ${value} exércitos`, () => onTrade([...selected].sort((a, b) => a - b)), { variant: 'primary', cls: 'btn-lg btn-block', disabled: true, attrs: { id: 'btn-trade' } });
 
-  const valid = () => {
-    if (selected.size !== 3) return false;
-    const syms = [...selected].map((i) => cards[i]);
-    if (syms.some((s) => !s)) return false;
-    const u = new Set(syms).size;
-    return u === 1 || u === 3;
-  };
   function refresh() {
     grid.querySelectorAll('.game-card').forEach((el, i) => el.setAttribute('aria-pressed', String(selected.has(i))));
-    const ok = valid();
+    const ok = selected.size === 3 && isValid([...selected]);
     tradeBtn.disabled = !ok || !canTrade;
-    if (!canTrade) status.textContent = reason || 'Trocas só no início do seu turno, na fase de reforço.';
-    else if (selected.size < 3) status.textContent = `Selecione 3 cartas iguais ou 3 diferentes (${selected.size} de 3).`;
-    else status.textContent = ok ? 'Combinação válida.' : 'Essa combinação não vale: precisam ser 3 iguais ou 3 diferentes.';
+    const own = [...selected].filter((i) => cards[i].mine).map((i) => cards[i].name);
+    if (!canTrade) status.textContent = reason;
+    else if (selected.size < 3) status.textContent = `Escolha 3 iguais ou 3 diferentes (${selected.size} de 3). O coringa completa qualquer trio.`;
+    else if (!ok) status.textContent = 'Esse trio não vale: precisam ser 3 iguais ou 3 diferentes.';
+    else status.textContent = own.length ? `Trio válido. Mais 2 exércitos em ${own.join(', ')}.` : 'Trio válido.';
   }
-  cards.forEach((sym, i) => {
-    const el = h('button', { type: 'button', class: `game-card card-${sym || 'oculta'}`, 'aria-pressed': 'false', 'aria-label': `Carta ${SYMBOL_NAMES[sym] || 'oculta'}`, onClick: () => {
+  cards.forEach((c, i) => {
+    const symName = SYMBOL_NAMES[c.sym] || 'oculta';
+    grid.append(h('button', { type: 'button', class: `game-card card-${c.sym || 'oculta'}`, 'aria-pressed': 'false', 'aria-label': `${symName}${c.name ? `, ${c.name}` : ''}${c.mine ? ', território seu' : ''}`, onClick: () => {
       if (selected.has(i)) selected.delete(i);
       else if (selected.size < 3) selected.add(i);
       refresh();
-    } }, cardSymbol(sym, 44), h('span', { class: 'card-name' }, SYMBOL_NAMES[sym] || ''), h('span', { class: 'card-check' }, icon('check')));
-    grid.append(el);
+    } },
+    cardSymbol(c.sym, 40),
+    h('span', { class: 'card-name' }, c.name || symName),
+    c.mine ? h('span', { class: 'card-own' }, 'seu, +2') : null,
+    h('span', { class: 'card-check' }, icon('check'))));
   });
   refresh();
   const content = cards.length
     ? h('div', { class: 'stack' },
       mustTrade ? h('div', { class: 'notice notice-warn' }, h('p', null, 'Com 5 ou mais cartas a troca é obrigatória antes de colocar exércitos.')) : null,
       grid, status)
-    : h('div', { class: 'empty' }, cardSymbol(null, 48), h('p', null, 'Você ainda não tem cartas.'), h('p', { class: 'muted small' }, 'Conquiste pelo menos um território no turno para ganhar uma carta ao encerrar.'));
+    : h('div', { class: 'empty' }, cardSymbol(null, 48), h('p', null, 'Você ainda não tem cartas.'), h('p', { class: 'muted small' }, 'Conquiste pelo menos um território no turno para ganhar uma ao encerrar.'));
   return {
     title: 'Cartas',
     subtitle: `Próxima troca vale ${value} exércitos`,
     content,
     footer: cards.length ? tradeBtn : null,
     cls: 'sheet-cards',
+  };
+}
+
+// Regras em palavras nossas (docs/SPEC-V2.md, R1 a R15).
+export function rulesSheet() {
+  const part = (title, ...items) => h('section', { class: 'rule' }, h('h3', { class: 'rule-title' }, title), h('ul', { class: 'rule-list' }, items.map((t) => h('li', null, t))));
+  const sym = (s) => h('span', { class: `rule-sym card-${s}` }, cardSymbol(s, 30), h('span', null, SYMBOL_NAMES[s]));
+  return {
+    title: 'Como jogar',
+    subtitle: 'De 2 a 6 pessoas; melhor com 3 ou mais',
+    content: h('div', { class: 'rules' },
+      part('Para vencer',
+        'Cumpra o seu objetivo secreto antes dos outros. No modo Dominação, tome o mapa inteiro.',
+        'O objetivo só vale da segunda rodada em diante.'),
+      part('Começo',
+        'A ordem e os territórios são sorteados, com 1 exército em cada.',
+        'Na primeira rodada todo mundo só coloca exércitos.'),
+      part('Reforço',
+        'Você recebe metade do número de territórios que tem, com mínimo de 3, e coloca onde quiser.',
+        'Região completa rende exércitos extras, que só podem ficar nela.'),
+      part('Ataque',
+        'Saia de um território com 2 ou mais exércitos contra um vizinho inimigo. Pode atacar quantas vezes quiser.',
+        'Cada lado rola até 3 dados. O ataque sempre deixa 1 exército em casa, que não rola.',
+        'O maior dado enfrenta o maior, o segundo enfrenta o segundo, e assim por diante. Empate é da defesa. Cada par perdido custa 1 exército.',
+        'Ao conquistar, entram de 1 a 3 exércitos, no máximo o número de dados que você rolou.'),
+      part('Movimento',
+        'Depois dos ataques, passe exércitos entre territórios vizinhos seus.',
+        'Faça quantos movimentos quiser, mas cada exército anda uma vez por turno e sempre fica 1 na origem.'),
+      h('section', { class: 'rule' },
+        h('h3', { class: 'rule-title' }, 'Cartas'),
+        h('div', { class: 'rule-syms' }, ['sol', 'montanha', 'onda', 'coringa'].map(sym)),
+        h('ul', { class: 'rule-list' },
+          h('li', null, 'Conquistou algo no turno? Ganha 1 carta ao encerrar.'),
+          h('li', null, 'Troque 3 iguais ou 3 diferentes no começo do seu turno. O coringa vale por qualquer símbolo.'),
+          h('li', null, 'As trocas rendem 4, 6, 8, 10, 12, 15, 20 e daí de 5 em 5. A conta é da mesa toda.'),
+          h('li', null, 'Carta de um território seu soma 2 exércitos direto nele.'),
+          h('li', null, 'Com 5 cartas a troca é obrigatória. Quem elimina um jogador fica com as cartas dele.')))),
+    cls: 'sheet-rules',
   };
 }
 
@@ -852,12 +1150,21 @@ export function logSheet({ entries }) {
   return { title: 'Histórico', subtitle: 'Mais recentes primeiro', content: list, cls: 'sheet-log' };
 }
 
-export function menuSheet({ items }) {
+export function menuSheet({ items, sound, fast, onSound, onFast }) {
+  const toggle = h('button', { type: 'button', role: 'switch', class: 'switch', id: 'menu-sound', 'aria-checked': String(sound), 'aria-label': 'Som', onClick: () => {
+    const v = toggle.getAttribute('aria-checked') !== 'true';
+    toggle.setAttribute('aria-checked', String(v));
+    onSound(v);
+  } }, h('i'));
   return {
     title: 'Partida',
-    content: h('div', { class: 'list' }, items.map((it) => h('button', { type: 'button', class: `list-row${it.danger ? ' is-danger' : ''}`, onClick: it.onClick, id: it.id },
+    content: h('div', { class: 'stack' }, h('div', { class: 'list' },
+      h('div', { class: 'setting' }, h('span', { class: 'list-icon' }, icon('sound')), h('span', { class: 'list-title' }, 'Som'), toggle),
+      h('div', { class: 'setting' }, h('span', { class: 'list-icon' }, icon('bolt')), h('span', { class: 'list-title' }, 'Velocidade'),
+        segmented('Velocidade', [{ value: 'normal', label: 'Normal' }, { value: 'fast', label: 'Rápida' }], fast ? 'fast' : 'normal', (v) => onFast(v === 'fast')))),
+    h('div', { class: 'list' }, items.map((it) => h('button', { type: 'button', class: `list-row${it.danger ? ' is-danger' : ''}`, onClick: it.onClick, id: it.id },
       h('span', { class: 'list-icon' }, icon(it.icon)),
-      h('span', { class: 'list-text' }, h('span', { class: 'list-title' }, it.label), it.desc ? h('span', { class: 'list-desc' }, it.desc) : null)))),
+      h('span', { class: 'list-text' }, h('span', { class: 'list-title' }, it.label), it.desc ? h('span', { class: 'list-desc' }, it.desc) : null))))),
     cls: 'sheet-menu',
   };
 }
@@ -877,7 +1184,7 @@ export function confirmSheet({ title, text, confirm, onConfirm, danger }) {
 /* Tela: Fim de jogo                                                   */
 /* ------------------------------------------------------------------ */
 
-export function renderOver(root, { winner, isMe, missionText, mode, round, standings, onAgain, againLabel, againNote, onHome }) {
+export function renderOver(root, { winner, isMe, missionText, mode, round, standings, total, onAgain, againLabel, againNote, onHome }) {
   root.replaceChildren(screen('screen-over',
     h('div', { class: 'over-wrap' },
       h('div', { class: 'over-hero' },
@@ -892,7 +1199,7 @@ export function renderOver(root, { winner, isMe, missionText, mode, round, stand
         h('ul', { class: 'standings' }, standings.map((s) => h('li', { class: `standing${s.alive ? '' : ' is-out'}` },
           dot(s.color, 'dot'),
           h('span', { class: 'standing-name' }, s.name),
-          h('span', { class: 'standing-bar', 'aria-hidden': 'true' }, h('i', { style: { width: `${Math.round((s.count / 29) * 100)}%`, background: s.color } })),
+          h('span', { class: 'standing-bar', 'aria-hidden': 'true' }, h('i', { style: { width: `${Math.round((s.count / total) * 100)}%`, background: s.color } })),
           h('span', { class: 'standing-n' }, s.alive ? s.count : 'fora'))))),
       h('div', { class: 'over-actions' },
         onAgain ? button(againLabel || 'Jogar de novo', onAgain, { variant: 'primary', cls: 'btn-lg btn-block', iconName: 'restart', attrs: { id: 'btn-again' } }) : null,

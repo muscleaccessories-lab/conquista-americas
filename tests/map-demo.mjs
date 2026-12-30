@@ -29,13 +29,13 @@ const ok = (cond, msg) => { console.log(`${cond ? 'ok  ' : 'FAIL'} ${msg}`); if 
 
 const browser = await chromium.launch();
 
-async function open(device, name) {
+async function open(device, name, query = '') {
   const ctx = await browser.newContext({ ...device, deviceScaleFactor: 1 });
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-  await page.goto(base);
+  await page.goto(base + query);
   await page.waitForSelector('.cm-badge');
   await page.waitForTimeout(150);
   const cdp = await ctx.newCDPSession(page);
@@ -69,7 +69,6 @@ async function drag(cdp, x0, y0, x1, y1, steps = 8) {
 {
   const s = await open(devices['iPhone 13'], 'iphone');
   const { page, cdp } = s;
-  console.log('geometria:', await page.evaluate(() => document.documentElement.dataset.geo));
   await page.screenshot({ path: `${outDir}/iphone-1-inicial.png` });
 
   const b = await center(page, 'eua-centro');
@@ -116,7 +115,7 @@ async function drag(cdp, x0, y0, x1, y1, steps = 8) {
     const st = await page.evaluate(() => ({ sel: document.querySelectorAll('.cm-outline.is-selected').length, tg: document.querySelectorAll('.cm-outline.is-target').length, dim: document.querySelectorAll('.cm-dim.is-dim').length }));
     ok(st.sel === 1 && st.tg > 0 && st.dim > 0, `seleção: 1 selecionado, ${st.tg} alvos, ${st.dim} escurecidos`);
     await page.screenshot({ path: `${outDir}/iphone-2-selecao.png` });
-    // ataque -> animate
+    // ataque com a batalha animada
     const tgt = await page.evaluate(() => document.querySelector('.cm-outline.is-target') && [...document.querySelectorAll('.cm-outline.is-target')].length);
     const tid = await page.evaluate(() => { const st = window.__state; const all = [...document.querySelectorAll('.cm-badge.is-target')]; return all[0].dataset.terr; });
     const tc = await center(page, tid);
@@ -125,14 +124,16 @@ async function drag(cdp, x0, y0, x1, y1, steps = 8) {
     await page.screenshot({ path: `${outDir}/iphone-3-ataque.png` });
     ok(tgt > 0, 'tocou num alvo');
   }
-  // animate: duração
+  // batalha: duração e limpeza das peças
   {
-    const ms = await page.evaluate(async () => { const t = performance.now(); await window.__map.animate([{ type: 'roll', from: 'peru', to: 'bolivia', a: [6], d: [3], lossA: 1, lossD: 1 }, { type: 'conquer', terr: 'bolivia', by: 'p1' }]); return performance.now() - t; });
-    ok(ms < 600, `animate() resolve em < 600ms (${ms.toFixed(0)}ms)`);
-    const left = await page.evaluate(() => document.querySelectorAll('.cm-float').length);
-    await page.waitForTimeout(80);
-    const left2 = await page.evaluate(() => document.querySelectorAll('.cm-float').length);
-    ok(left2 === 0, `números flutuantes removidos (${left}→${left2})`);
+    const roll = { type: 'roll', from: 'peru', to: 'bolivia', a: [6], d: [3], lossA: 0, lossD: 1 };
+    const ms = await page.evaluate(async (r) => { const t = performance.now(); await window.__battle([r, { type: 'conquer', terr: 'bolivia', by: 'p1' }], 'p2'); return performance.now() - t; }, roll);
+    ok(ms > 600 && ms < 1300, `batalha com conquista resolve em até 1,3 s (${ms.toFixed(0)}ms)`);
+    const skip = await page.evaluate(async (r) => { const t = performance.now(); const p = window.__battle([r], 'p2'); setTimeout(() => window.__fx.skip(), 60); await p; return performance.now() - t; }, roll);
+    ok(skip < 250, `pular termina na hora (${skip.toFixed(0)}ms)`);
+    await page.waitForTimeout(1000);
+    const left = await page.evaluate(() => document.querySelector('.fx-layer').childElementCount + document.querySelectorAll('.cm-wave').length);
+    ok(left === 0, `nenhuma peça de efeito sobra no mapa (${left})`);
   }
   // arraste não dispara toque
   {
@@ -154,16 +155,15 @@ async function drag(cdp, x0, y0, x1, y1, steps = 8) {
     await page.waitForTimeout(30);
     ok((await lastTap(page)) === c.id, `toque com zoom acerta ${c.id}`);
     // limite máximo
-    await pinch(cdp, 195, 380, 60, 360);
-    await pinch(cdp, 195, 380, 60, 360);
-    ok(Math.abs((await zoom(page)) - 4) < 1e-6, `zoom limitado a 4x (${(await zoom(page)).toFixed(2)})`);
+    for (let i = 0; i < 4; i++) await pinch(cdp, 195, 380, 60, 360);
+    const maxZ = await page.evaluate(() => window.__map.maxZoom);
+    ok(maxZ >= 4 && maxZ <= 9 && Math.abs((await zoom(page)) - maxZ) < 1e-6, `zoom limitado a ${maxZ.toFixed(1)}x (${(await zoom(page)).toFixed(2)})`);
     // pan extremo não perde o mapa
     for (let i = 0; i < 6; i++) await drag(cdp, 50, 100, 380, 700, 4);
     const vis = await page.evaluate(() => { const r = document.querySelector('.cm-view').getBoundingClientRect(); return { x: r.x, y: r.y }; });
     ok(vis.x <= 0.5 && vis.y <= 0.5, `pan limitado na borda (conteúdo em ${vis.x.toFixed(1)},${vis.y.toFixed(1)})`);
     // pinça para fora: mínimo 1x
-    await pinch(cdp, 195, 380, 360, 40);
-    await pinch(cdp, 195, 380, 360, 40);
+    for (let i = 0; i < 4; i++) await pinch(cdp, 195, 380, 360, 40);
     ok(Math.abs((await zoom(page)) - 1) < 1e-6, `zoom mínimo 1x (${(await zoom(page)).toFixed(2)})`);
   }
   // duplo toque no mar
@@ -214,7 +214,8 @@ async function drag(cdp, x0, y0, x1, y1, steps = 8) {
     const idColor = await page.evaluate(() => document.querySelector('.cm-terr[data-terr="' + Object.keys(window.__state.owner).find((k) => window.__state.owner[k] === 'p2') + '"]').getAttribute('fill'));
     ok(idColor === '#2f6fb3', `cor por id aceita (${idColor})`);
     const neutral = await page.evaluate(() => { window.__map.render({ players: [], owner: {}, armies: {} }, {}); return document.querySelector('.cm-terr[data-terr="alasca"]').getAttribute('fill'); });
-    ok(neutral === '#dfe7f0', `sem dono usa o tom da região (${neutral})`);
+    const tint = await page.evaluate(async () => (await import('../js/maps/index.js')).getMap('americas').region.norte.tint);
+    ok(neutral === tint, `sem dono usa o tom da região (${neutral})`);
     await page.evaluate(() => window.__map.render(window.__state, { myId: 'p1' }));
   }
   ok(s.errors.length === 0, `sem erros no console ${s.errors.join(' | ')}`);
@@ -227,8 +228,8 @@ async function drag(cdp, x0, y0, x1, y1, steps = 8) {
   const page = await ctx.newPage();
   await page.goto(base);
   await page.waitForSelector('.cm-badge');
-  const ms = await page.evaluate(async () => { const t = performance.now(); await window.__map.animate([{ type: 'roll', from: 'peru', to: 'bolivia', lossA: 1, lossD: 1 }]); return performance.now() - t; });
-  ok(ms < 30, `reduced-motion: animate instantâneo (${ms.toFixed(1)}ms)`);
+  const ms = await page.evaluate(async () => { const t = performance.now(); await window.__battle([{ type: 'roll', from: 'peru', to: 'bolivia', a: [6], d: [6], lossA: 1, lossD: 0 }], 'p2'); return performance.now() - t; });
+  ok(ms < 30, `reduced-motion: batalha instantânea (${ms.toFixed(1)}ms)`);
   await ctx.close();
 }
 
@@ -245,6 +246,25 @@ for (const [name, vp] of [['ipad-retrato', { width: 820, height: 1180 }], ['ipad
   }
   await page.screenshot({ path: `${outDir}/${name}.png` });
   ok(s.errors.length === 0, `${name}: sem erros ${s.errors.join(' | ')}`);
+  await s.ctx.close();
+}
+
+// ---------- todos os mapas: todo selo pode ser tocado (ampliando quando o mapa é apertado) ----------
+for (const id of ['americas', 'mundo', 'brasil', 'corpo']) for (const [name, dev] of [['iphone', devices['iPhone 13']], ['pc', { viewport: { width: 1366, height: 768 } }]]) {
+  const s = await open(dev, name, `?map=${id}`);
+  const { page } = s;
+  const ids = await page.evaluate(() => Object.keys(window.__state.owner));
+  const miss = [];
+  for (const t of ids) {
+    await page.evaluate((x) => { window.__map.resetView(); window.__map.focus(x); }, t);
+    await page.waitForTimeout(330);
+    const c = await center(page, t);
+    if (dev.hasTouch) await page.touchscreen.tap(c.x, c.y); else await page.mouse.click(c.x, c.y);
+    await page.waitForTimeout(20);
+    if ((await lastTap(page)) !== t) miss.push(t);
+  }
+  ok(!miss.length, `${id} (${name}): ${ids.length} territórios tocáveis ${miss.join(', ')}`);
+  ok(s.errors.length === 0, `${id} (${name}): sem erros ${s.errors.join(' | ')}`);
   await s.ctx.close();
 }
 

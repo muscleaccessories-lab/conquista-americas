@@ -1,20 +1,19 @@
-// Conquista das Américas — regras puras e determinísticas + bot.
+// Conquista das Américas — regras puras e determinísticas + bot (versão 2, docs/SPEC-V2.md).
 // Nenhuma função aqui usa Math.random, data/hora ou muta o estado recebido.
+// Tudo é genérico: o mapa vem de state.mapId (js/maps/index.js).
 
-import {
-  REGIONS, TERRITORIES, TERRITORY_BY_ID,
-  PLAYER_COLORS, SETUP_ARMIES, SETUP_POSITION_BONUS, CARD_SYMBOLS, TRADE_VALUES,
-} from './map-data.js';
+import { MAPS, getMap } from './maps/index.js';
+import { PLAYER_COLORS, CARD_SYMBOLS, TRADE_VALUES } from './constants.js';
 
-const TERR_IDS = TERRITORIES.map((t) => t.id);
+export const STATE_VERSION = 2;
+export const JOKER = 'coringa';
+const JOKERS = 2;
 const LOG_MAX = 40;
+const MAX_DICE = 3;
 
-// Exércitos do posicionamento inicial do jogador na posição idx (0 = primeiro).
-// Compensação da vantagem de jogar primeiro (revisão de dados): cada posição
-// depois da primeira recebe SETUP_POSITION_BONUS[n] exércitos a mais.
-export function setupArmiesFor(nPlayers, idx) {
-  return SETUP_ARMIES[nPlayers] + idx * (SETUP_POSITION_BONUS[nPlayers] || 0);
-}
+const mapOf = (state) => getMap(state.mapId);
+const terrsOf = (map) => map.data.TERRITORIES;
+const hasTerr = (map, id) => typeof id === 'string' && Object.hasOwn(map.terr, id);
 
 // ---------- RNG (mulberry32, estado guardado em state.rng) ----------
 
@@ -38,64 +37,134 @@ function shuffle(state, arr) {
   return a;
 }
 
-// ---------- Objetivos ----------
+// ---------- Probabilidades dos dados (exatas, memorizadas) ----------
 
-// Os objetivos de contagem escalam com o número de jogadores (revisão de dados):
-// com poucos jogadores cada um já começa com muitos territórios.
-// Objetivos de região podem exigir também um total mínimo de territórios (`total`, por
-// número de jogadores). Sem isso, com 2 jogadores o primeiro a atacar cumpria o objetivo
-// já no primeiro turno de ataque (tem ~19 territórios depois dele).
-const MISSIONS = {
-  1: { regions: ['norte', 'brasil'], total: { 2: 20, 3: 16 }, text: 'Controlar a América do Norte e o Brasil' },
-  2: { regions: ['central', 'andino', 'cone'], total: { 2: 20 }, text: 'Controlar a América Central e Caribe, o Norte Andino e o Cone Sul' },
-  3: { regions: ['brasil', 'cone'], total: { 2: 20, 3: 16, 4: 14, 5: 14, 6: 14 }, text: 'Controlar o Brasil e o Cone Sul' },
-  4: { regions: ['norte', 'andino'], total: { 2: 20, 3: 16 }, text: 'Controlar a América do Norte e o Norte Andino' },
-  5: { count: { 2: 24, 3: 21, 4: 18, 5: 18, 6: 18 }, text: (c) => `Controlar ${c} territórios.` },
-  6: { count: { 2: 20, 3: 17, 4: 14, 5: 14, 6: 14 }, min: 2, text: (c) => `Controlar ${c} territórios com pelo menos 2 exércitos em cada.` },
-};
+const lossCache = new Map();
 
-// Quantos territórios o objetivo de contagem exige numa partida de nPlayers jogadores.
-export function missionCount(id, nPlayers) {
-  const def = MISSIONS[id];
-  return def && def.count ? def.count[nPlayers] || def.count[6] : null;
-}
-
-// Total mínimo de territórios que o objetivo de região exige (0 = só as regiões).
-export function missionTotal(id, nPlayers) {
-  const def = MISSIONS[id];
-  return def && def.total ? def.total[nPlayers] || 0 : 0;
-}
-
-function missionOf(id, nPlayers) {
-  const def = MISSIONS[id];
-  let text;
-  if (typeof def.text === 'function') text = def.text(missionCount(id, nPlayers));
-  else {
-    const total = missionTotal(id, nPlayers);
-    text = total ? `${def.text}, com pelo menos ${total} territórios no total.` : `${def.text}.`;
+// Chance de o atacante perder 0, 1, 2… exércitos numa rolagem de `a` dados contra `d`.
+// Enumera todas as faces uma única vez por combinação.
+export function lossOdds(a, d) {
+  const key = a * 10 + d;
+  if (lossCache.has(key)) return lossCache.get(key);
+  const pairs = Math.min(a, d);
+  // Todas as mãos ordenadas de n dados, com a quantidade de vezes que aparecem.
+  const hands = (n) => {
+    const out = new Map();
+    const rec = (faces) => {
+      if (faces.length === n) {
+        const k = [...faces].sort((x, y) => y - x).join('');
+        out.set(k, (out.get(k) || 0) + 1);
+        return;
+      }
+      for (let f = 1; f <= 6; f++) rec([...faces, f]);
+    };
+    rec([]);
+    return [...out].map(([k, w]) => [[...k].map(Number), w]);
+  };
+  const counts = Array(pairs + 1).fill(0);
+  const defense = hands(d);
+  for (const [ra, wa] of hands(a)) {
+    for (const [rd, wd] of defense) {
+      let lost = 0;
+      for (let i = 0; i < pairs; i++) if (ra[i] <= rd[i]) lost++;
+      counts[lost] += wa * wd;
+    }
   }
-  return { id, text };
+  const total = 6 ** (a + d);
+  const odds = counts.map((c) => c / total);
+  lossCache.set(key, odds);
+  return odds;
 }
 
-function eliminateMission(target) {
-  return { id: 7, text: `Eliminar ${target.name}.`, targetId: target.id };
+const CHANCE_MAX = 300; // acima disso o resultado já não muda na prática
+const chanceRows = []; // chanceRows[a][d]
+
+// Chance exata de conquistar atacando até o fim: `a` exércitos na origem contra `d` na defesa.
+export function conquerChance(a, d) {
+  if (d <= 0) return 1;
+  if (a < 2) return 0;
+  const big = Math.max(a, d);
+  if (big > CHANCE_MAX) {
+    const f = CHANCE_MAX / big;
+    return conquerChance(Math.max(2, Math.round(a * f)), Math.max(1, Math.round(d * f)));
+  }
+  for (let i = 2; i <= a; i++) {
+    const row = chanceRows[i] || (chanceRows[i] = [1]);
+    for (let j = row.length; j <= d; j++) {
+      const odds = lossOdds(Math.min(MAX_DICE, i - 1), Math.min(MAX_DICE, j));
+      const pairs = odds.length - 1;
+      let p = 0;
+      for (let lost = 0; lost <= pairs; lost++) {
+        const left = i - lost;
+        const def = j - (pairs - lost);
+        p += odds[lost] * (def === 0 ? 1 : left < 2 ? 0 : chanceRows[left][def]);
+      }
+      row[j] = p;
+    }
+  }
+  return chanceRows[a][d];
+}
+
+// ---------- Objetivos ----------
+// Tipos (R13): regions (com extra 0|1), count (N territórios), count2 (M territórios com 2+), eliminate.
+// Os números são frações do mapa. Só com 2 jogadores (cada um já começa com metade da terra)
+// as frações sobem e os objetivos de região pedem também um total mínimo: sem isso,
+// 29% das partidas simuladas acabavam na rodada 2. Com 3 ou mais não foi preciso.
+const SCALE = { count: 0.57, count2: 0.43, total: 0 };
+const SCALE_2P = { count: 0.83, count2: 0.69, total: 0.69 };
+
+// Quantos territórios os objetivos exigem neste mapa: { count, count2, total }.
+export function missionNumbers(mapId, nPlayers) {
+  const n = terrsOf(getMap(mapId)).length;
+  const f = nPlayers === 2 ? SCALE_2P : SCALE;
+  return { count: Math.round(n * f.count), count2: Math.round(n * f.count2), total: Math.round(n * f.total) };
+}
+
+const joinNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} e ${names[names.length - 1]}`);
+
+function countMission(state) {
+  const { count } = missionNumbers(state.mapId, state.players.length);
+  return { id: 'terr', type: 'count', count, text: `Ter ${count} territórios.` };
+}
+
+function buildMission(state, def, playerId) {
+  const map = mapOf(state);
+  const nums = missionNumbers(state.mapId, state.players.length);
+  if (def.type === 'regions') {
+    const names = joinNames(def.regions.map((r) => map.region[r].name));
+    let text = `Controlar por inteiro: ${names}`;
+    if (def.extra) text += ', mais uma região à sua escolha';
+    if (nums.total) text += `. E ter pelo menos ${nums.total} territórios no total`;
+    return { id: def.id, type: 'regions', regions: [...def.regions], extra: def.extra ? 1 : 0, total: nums.total, text: `${text}.` };
+  }
+  if (def.type === 'count2') {
+    return { id: 'terr2', type: 'count2', count: nums.count2, text: `Ter ${nums.count2} territórios com 2 ou mais exércitos em cada.` };
+  }
+  if (def.type === 'eliminate' && def.targetId !== playerId) {
+    const target = findPlayer(state, def.targetId);
+    if (target) return { id: 'elim', type: 'eliminate', targetId: target.id, text: `Eliminar ${target.name}.` };
+  }
+  return countMission(state);
 }
 
 function missionDone(state, p) {
   const m = p.mission;
   if (!m) return false;
-  if (m.id === 7) {
+  const mine = territoriesOf(state, p.id);
+  if (m.type === 'eliminate') {
     const target = findPlayer(state, m.targetId);
-    return !!target && !target.alive && target.eliminatedBy === p.id;
+    if (!target || target.id === p.id) return mine.length >= countMission(state).count;
+    return !target.alive && target.eliminatedBy === p.id;
   }
-  const def = MISSIONS[m.id];
-  if (def.regions) {
-    if (!def.regions.every((r) => ownsRegion(state, p.id, r))) return false;
-    return territoriesOf(state, p.id).length >= missionTotal(m.id, state.players.length);
+  if (m.type === 'regions') {
+    if (!m.regions.every((r) => ownsRegion(state, p.id, r))) return false;
+    if (mine.length < (m.total || 0)) return false;
+    if (!m.extra) return true;
+    const others = mapOf(state).data.REGIONS.filter((r) => !m.regions.includes(r.id) && ownsRegion(state, p.id, r.id));
+    return others.length >= m.extra;
   }
-  const min = def.min || 1;
-  const need = missionCount(m.id, state.players.length);
-  return TERR_IDS.filter((t) => state.owner[t] === p.id && state.armies[t] >= min).length >= need;
+  if (m.type === 'count2') return mine.filter((t) => state.armies[t] >= 2).length >= m.count;
+  return m.type === 'count' && mine.length >= m.count;
 }
 
 // ---------- Utilidades de leitura ----------
@@ -109,22 +178,16 @@ function currentPlayer(state) {
 }
 
 function territoriesOf(state, pid) {
-  return TERR_IDS.filter((t) => state.owner[t] === pid);
+  return terrsOf(mapOf(state)).filter((t) => state.owner[t.id] === pid).map((t) => t.id);
 }
 
 function ownsRegion(state, pid, regionId) {
-  return TERRITORIES.every((t) => t.region !== regionId || state.owner[t.id] === pid);
+  return terrsOf(mapOf(state)).every((t) => t.region !== regionId || state.owner[t.id] === pid);
 }
 
 function enemyNeighbors(state, terr) {
   const me = state.owner[terr];
-  return TERRITORY_BY_ID[terr].adj.filter((n) => state.owner[n] !== me);
-}
-
-function isValidSet(symbols) {
-  if (symbols.length !== 3 || symbols.some((s) => !CARD_SYMBOLS.includes(s))) return false;
-  const distinct = new Set(symbols).size;
-  return distinct === 1 || distinct === 3;
+  return mapOf(state).terr[terr].adj.filter((n) => state.owner[n] !== me);
 }
 
 function nameOf(state, pid) {
@@ -132,8 +195,8 @@ function nameOf(state, pid) {
   return p ? p.name : '?';
 }
 
-function terrName(id) {
-  return TERRITORY_BY_ID[id] ? TERRITORY_BY_ID[id].name : id;
+function terrName(state, id) {
+  return mapOf(state).terr[id].name;
 }
 
 function log(state, msg) {
@@ -151,6 +214,8 @@ function toInt(n, label) {
   return v;
 }
 
+const armiesWord = (n) => (n === 1 ? '1 exército' : `${n} exércitos`);
+
 // ---------- API pública de consulta ----------
 
 export function tradeValue(state) {
@@ -159,44 +224,88 @@ export function tradeValue(state) {
   return TRADE_VALUES[TRADE_VALUES.length - 1] + 5 * (n - TRADE_VALUES.length + 1);
 }
 
-export function reinforcementsFor(state, playerId) {
-  const count = territoriesOf(state, playerId).length;
-  const base = Math.max(3, Math.floor(count / 2));
-  const regions = REGIONS.filter((r) => ownsRegion(state, playerId, r.id)).map((r) => ({ id: r.id, bonus: r.bonus }));
-  const total = base + regions.reduce((s, r) => s + r.bonus, 0);
-  return { base, regions, total };
+// 3 iguais, 3 diferentes ou qualquer trio com coringa (ele completa uma das duas).
+export function isTradeSet(cards) {
+  if (!Array.isArray(cards) || cards.length !== 3) return false;
+  const syms = cards.map((c) => c && c.sym);
+  if (syms.some((s) => s !== JOKER && !CARD_SYMBOLS.includes(s))) return false;
+  if (syms.includes(JOKER)) return true;
+  const distinct = new Set(syms).size;
+  return distinct === 1 || distinct === 3;
 }
 
-export function attackTargets(state, fromId) {
-  if (!TERRITORY_BY_ID[fromId] || (state.armies[fromId] || 0) < 2) return [];
-  return enemyNeighbors(state, fromId);
-}
-
-export function moveTargets(state, fromId) {
-  if (!TERRITORY_BY_ID[fromId] || (state.armies[fromId] || 0) < 2) return [];
-  const me = state.owner[fromId];
-  const seen = new Set([fromId]);
-  const queue = [fromId];
+// Todas as trocas possíveis com a mão (trios de índices).
+export function tradeSets(cards) {
   const out = [];
-  while (queue.length) {
-    const cur = queue.shift();
-    for (const n of TERRITORY_BY_ID[cur].adj) {
-      if (seen.has(n) || state.owner[n] !== me) continue;
-      seen.add(n);
-      out.push(n);
-      queue.push(n);
+  for (let i = 0; i < cards.length; i++) {
+    for (let j = i + 1; j < cards.length; j++) {
+      for (let k = j + 1; k < cards.length; k++) {
+        if (isTradeSet([cards[i], cards[j], cards[k]])) out.push([i, j, k]);
+      }
     }
   }
   return out;
 }
 
-// Esconde objetivos e símbolos das cartas dos outros (mantém a contagem).
-// No fim da partida tudo é revelado. O estado do sorteio também é escondido.
+// Melhor troca da mão: mais cartas de territórios seus, gastando menos coringas. null se não há.
+export function bestTradeSet(state, playerId) {
+  const { cards } = findPlayer(state, playerId);
+  let best = null;
+  let bestScore = -Infinity;
+  for (const set of tradeSets(cards)) {
+    const score = set.reduce((s, i) => s + (cards[i].terr && state.owner[cards[i].terr] === playerId ? 2 : 0) - (cards[i].sym === JOKER ? 1.5 : 0), 0);
+    if (score > bestScore) { bestScore = score; best = set; }
+  }
+  return best;
+}
+
+export function reinforcementsFor(state, playerId) {
+  const count = territoriesOf(state, playerId).length;
+  const base = Math.max(3, Math.floor(count / 2));
+  const regions = mapOf(state).data.REGIONS.filter((r) => ownsRegion(state, playerId, r.id)).map((r) => ({ id: r.id, bonus: r.bonus }));
+  const total = base + regions.reduce((s, r) => s + r.bonus, 0);
+  return { base, regions, total };
+}
+
+// Quantos dos exércitos pendentes cabem neste território (regional da região dele + livres).
+export function placeableAt(state, terr) {
+  const map = mapOf(state);
+  if (state.turn.phase !== 'reinforce' || !hasTerr(map, terr) || state.owner[terr] !== currentPlayer(state).id) return 0;
+  return state.turn.free + (state.turn.regional[map.terr[terr].region] || 0);
+}
+
+// Territórios do jogador da vez que ainda podem receber exércitos.
+export function placeTargets(state) {
+  return territoriesOf(state, currentPlayer(state).id).filter((t) => placeableAt(state, t) > 0);
+}
+
+export function attackTargets(state, fromId) {
+  if (!hasTerr(mapOf(state), fromId) || (state.armies[fromId] || 0) < 2) return [];
+  return enemyNeighbors(state, fromId);
+}
+
+// Quantos exércitos ainda podem sair do território na fase de movimento (R9):
+// fica 1, e quem chegou por movimento neste turno não anda de novo.
+export function movableFrom(state, terr) {
+  const a = state.armies[terr] || 0;
+  return Math.max(0, Math.min(a - 1, a - ((state.turn.arrived || {})[terr] || 0)));
+}
+
+export function moveTargets(state, fromId) {
+  if (!hasTerr(mapOf(state), fromId) || movableFrom(state, fromId) < 1) return [];
+  const me = state.owner[fromId];
+  return mapOf(state).terr[fromId].adj.filter((n) => state.owner[n] === me);
+}
+
+// O que cada jogador pode ver: sem baralho, descarte nem sorteio, e sem objetivo e cartas
+// dos outros (só a contagem). No fim da partida objetivos e cartas são revelados.
 export function redactFor(state, playerId) {
   const s = structuredClone(state);
-  if (s.turn.phase === 'over') return s;
   s.rng = 0;
   s.seed = 0;
+  s.deck = [];
+  s.discard = [];
+  if (s.turn.phase === 'over') return s;
   for (const p of s.players) {
     if (p.id === playerId) continue;
     p.cards = p.cards.map(() => null);
@@ -207,22 +316,26 @@ export function redactFor(state, playerId) {
 
 // ---------- Criação ----------
 
-export function createGame({ players, mode = 'objetivos', seed = 1 } = {}) {
+export function createGame({ players, mode = 'objetivos', seed = 1, mapId = MAPS[0].id } = {}) {
   if (!Array.isArray(players) || players.length < 2 || players.length > 6) {
     fail('A partida precisa de 2 a 6 jogadores.');
   }
   if (mode !== 'objetivos' && mode !== 'dominacao') fail('Modo de jogo inválido.');
+  if (!MAPS.some((m) => m.id === mapId)) fail('Mapa inválido.');
   const ids = new Set(players.map((p) => p.id));
   if (ids.size !== players.length || players.some((p) => p.id == null || p.id === '')) {
     fail('Cada jogador precisa de um identificador único.');
   }
+  const terrs = terrsOf(getMap(mapId));
 
   const state = {
-    v: 1,
+    v: STATE_VERSION,
+    mapId,
     mode,
     seed: seed >>> 0,
     rng: seed >>> 0,
     seq: 0,
+    // A cor segue a ordem de entrada na sala; a ordem de jogar é sorteada logo abaixo.
     players: players.map((p, i) => ({
       id: String(p.id),
       name: String(p.name || `Jogador ${i + 1}`).slice(0, 24),
@@ -236,40 +349,47 @@ export function createGame({ players, mode = 'objetivos', seed = 1 } = {}) {
     })),
     owner: {},
     armies: {},
-    turn: { idx: 0, round: 0, phase: 'setup', toPlace: setupArmiesFor(players.length, 0), conquered: false, pending: null, lastRoll: null },
+    turn: { idx: 0, round: 1, phase: 'reinforce', free: 0, regional: {}, toPlace: 0, arrived: {}, conquered: false, pending: null, lastRoll: null },
     trades: 0,
+    deck: [],
+    discard: [],
     winner: null,
     log: [],
   };
+  state.players = shuffle(state, state.players);
 
-  // Distribui territórios em rodízio, 1 exército em cada.
-  shuffle(state, TERR_IDS).forEach((t, i) => {
-    state.owner[t] = state.players[i % state.players.length].id;
+  // Distribui territórios em rodízio, 1 exército em cada, a partir do último a jogar:
+  // quando a conta não fecha, o território que sobra compensa quem joga depois.
+  shuffle(state, terrs.map((t) => t.id)).forEach((t, i) => {
+    state.owner[t] = state.players[players.length - 1 - (i % players.length)].id;
     state.armies[t] = 1;
   });
 
+  // Uma carta por território (símbolos em proporção igual) + 2 coringas.
+  state.deck = shuffle(state, [
+    ...terrs.map((t, i) => ({ terr: t.id, sym: CARD_SYMBOLS[i % CARD_SYMBOLS.length] })),
+    ...Array.from({ length: JOKERS }, () => ({ terr: null, sym: JOKER })),
+  ]);
+
   if (mode === 'objetivos') {
-    const n = players.length;
-    // Os objetivos 5 e 6 escalam com o número de jogadores (missionCount), então todos entram no sorteio.
-    const pool = [1, 2, 3, 4, 5, 6].map((id) => ({ id }));
-    for (const p of state.players) pool.push({ id: 7, targetId: p.id });
-    const drawn = shuffle(state, pool);
-    state.players.forEach((p, i) => {
-      const d = drawn[i];
-      if (d.id !== 7) p.mission = missionOf(d.id, n);
-      else if (d.targetId === p.id) p.mission = missionOf(5, n);
-      else p.mission = eliminateMission(findPlayer(state, d.targetId));
-    });
+    const pool = shuffle(state, [
+      ...getMap(mapId).data.MISSIONS,
+      { type: 'count' },
+      { type: 'count2' },
+      ...state.players.map((p) => ({ type: 'eliminate', targetId: p.id })),
+    ]);
+    state.players.forEach((p, i) => { p.mission = buildMission(state, pool[i % pool.length], p.id); });
   }
 
-  log(state, `Partida criada. ${state.players[0].name} começa a posicionar exércitos.`);
+  log(state, `Partida criada. ${state.players[0].name} começa.`);
+  startTurn(state);
   return state;
 }
 
 // ---------- Ações ----------
 
 export function applyAction(input, playerId, action) {
-  if (!input || !input.turn) fail('Estado inválido.');
+  if (!input || !input.turn || input.v !== STATE_VERSION) fail('Estado inválido.');
   if (input.turn.phase === 'over') fail('A partida já terminou.');
   const cur = currentPlayer(input);
   if (!cur || cur.id !== playerId) fail('Não é a sua vez.');
@@ -281,16 +401,15 @@ export function applyAction(input, playerId, action) {
 
   const state = structuredClone(input);
   state.seq += 1;
-  // Campos temporários: os handlers empurram eventos aqui (nunca saem desta função).
+  // Campo temporário: os handlers empurram eventos aqui (nunca sai desta função).
   state._events = [];
-  state._turnEvent = false;
   handler(state, cur.id, action);
-  if (state._turnEvent) state._events.push({ type: 'turn', who: currentPlayer(state).id });
-  // Objetivos só contam depois do posicionamento inicial.
-  if (input.turn.phase !== 'setup') checkVictory(state, cur.id);
+  const turnPassed = state.turn.idx !== input.turn.idx || state.turn.round !== input.turn.round;
+  if (turnPassed) state._events.push({ type: 'turn', who: currentPlayer(state).id });
+  // Vitória só a partir da rodada 2 (na rodada 1 ninguém ataca).
+  if (input.turn.round > 1) checkVictory(state, cur.id);
   const events = state._events;
   delete state._events;
-  delete state._turnEvent;
   return { state, events };
 }
 
@@ -310,42 +429,50 @@ const HANDLERS = {
   endTurn: doEndTurn,
 };
 
+const sumValues = (o) => Object.values(o).reduce((s, n) => s + n, 0);
+
+function countToPlace(state) {
+  state.turn.toPlace = state.turn.free + sumValues(state.turn.regional);
+}
+
 function doPlace(state, pid, a) {
-  const { phase } = state.turn;
-  if (phase !== 'setup' && phase !== 'reinforce') fail('Agora não é hora de colocar exércitos.');
-  if (phase === 'reinforce' && findPlayer(state, pid).cards.length >= 5) {
-    fail('Você tem 5 ou mais cartas: troque antes de colocar exércitos.');
-  }
-  if (!TERRITORY_BY_ID[a.terr]) fail('Território inválido.');
+  if (state.turn.phase !== 'reinforce') fail('Agora não é hora de colocar exércitos.');
+  if (findPlayer(state, pid).cards.length >= 5) fail('Você tem 5 ou mais cartas: troque antes de colocar exércitos.');
+  const map = mapOf(state);
+  if (!hasTerr(map, a.terr)) fail('Território inválido.');
   if (state.owner[a.terr] !== pid) fail('Esse território não é seu.');
   const n = a.n == null ? 1 : toInt(a.n, 'exércitos');
   if (n < 1) fail('Coloque pelo menos 1 exército.');
-  if (n > state.turn.toPlace) fail(`Você só tem ${state.turn.toPlace} exército(s) para colocar.`);
-
-  state.armies[a.terr] += n;
-  state.turn.toPlace -= n;
-  log(state, `${nameOf(state, pid)} colocou ${n} em ${terrName(a.terr)}.`);
-  if (state.turn.toPlace === 0) afterPlacingAll(state);
+  if (n > state.turn.toPlace) fail(`Você só tem ${armiesWord(state.turn.toPlace)} para colocar.`);
+  const room = placeableAt(state, a.terr);
+  if (n > room) {
+    const locked = Object.entries(state.turn.regional).filter(([, k]) => k > 0).map(([r]) => map.region[r].name);
+    fail(room ? `Aqui cabem só ${room}. O resto é bônus de ${joinNames(locked)}.` : `Os exércitos que faltam só podem ir para ${joinNames(locked)}.`);
+  }
+  putArmies(state, pid, a.terr, n);
+  log(state, `${nameOf(state, pid)} colocou ${n} em ${terrName(state, a.terr)}.`);
+  if (state.turn.toPlace === 0) afterPlacingAll(state, pid);
 }
 
-// Quando acabam os exércitos: no setup passa ao próximo; no reforço vai para o ataque.
-// Na rodada 1 não há ataques (revisão de dados): o reforço leva direto ao movimento.
-function afterPlacingAll(state) {
-  if (state.turn.phase === 'reinforce') {
-    state.turn.phase = state.turn.round <= 1 ? 'move' : 'attack';
-    return;
+// Usa primeiro o bônus preso à região; o resto sai dos livres.
+function putArmies(state, pid, terr, n) {
+  const { region } = mapOf(state).terr[terr];
+  const { regional } = state.turn;
+  const bonus = Math.min(n, regional[region] || 0);
+  if (bonus) {
+    regional[region] -= bonus;
+    if (!regional[region]) delete regional[region];
   }
-  // setup
-  const n = state.players.length;
-  if (state.turn.idx < n - 1) {
-    state.turn.idx += 1;
-    state.turn.toPlace = setupArmiesFor(n, state.turn.idx);
-    state._turnEvent = true;
-  } else {
-    state.turn.idx = 0;
-    state.turn.round = 1;
-    beginTurn(state);
-  }
+  state.turn.free -= n - bonus;
+  state.armies[terr] += n;
+  countToPlace(state);
+  state._events.push({ type: 'place', who: pid, terr, n });
+}
+
+// Rodada 1 é só colocar: a vez passa sozinha. Depois disso, vai para o ataque.
+function afterPlacingAll(state, pid) {
+  if (state.turn.round <= 1) endTurn(state, pid);
+  else state.turn.phase = 'attack';
 }
 
 function doTrade(state, pid, a) {
@@ -355,14 +482,28 @@ function doTrade(state, pid, a) {
   if (idx.length !== 3 || new Set(idx).size !== 3 || idx.some((i) => !Number.isInteger(i) || i < 0 || i >= p.cards.length)) {
     fail('Escolha 3 cartas diferentes da sua mão.');
   }
-  if (!isValidSet(idx.map((i) => p.cards[i]))) fail('A troca precisa de 3 símbolos iguais ou 3 diferentes.');
+  const used = idx.map((i) => p.cards[i]);
+  if (!isTradeSet(used)) fail('A troca precisa de 3 símbolos iguais ou 3 diferentes (o coringa completa).');
 
   const value = tradeValue(state);
   p.cards = p.cards.filter((_, i) => !idx.includes(i));
+  state.discard.push(...used);
   state.trades += 1;
-  state.turn.toPlace += value;
-  state._events.push({ type: 'trade', who: pid, value });
-  log(state, `${p.name} trocou cartas por ${value} exércitos.`);
+  state.turn.free += value;
+  countToPlace(state);
+  // Carta de território que é seu: +2 exércitos direto nele.
+  const bonus = used.filter((c) => c.terr && state.owner[c.terr] === pid).map((c) => c.terr);
+  for (const t of bonus) state.armies[t] += 2;
+  state._events.push({ type: 'trade', who: pid, value, bonus });
+  log(state, `${p.name} trocou cartas por ${value} exércitos${bonus.length ? `, com +2 em ${joinNames(bonus.map((t) => terrName(state, t)))}` : ''}.`);
+}
+
+function drawCard(state) {
+  if (!state.deck.length) {
+    state.deck = shuffle(state, state.discard);
+    state.discard = [];
+  }
+  return state.deck.pop() || null; // todas na mão dos jogadores: não há o que comprar
 }
 
 function rollDice(state, n) {
@@ -372,30 +513,28 @@ function rollDice(state, n) {
 }
 
 function doAttack(state, pid, a) {
-  if (state.turn.round <= 1 && state.turn.phase === 'move') fail('Na primeira rodada não há ataques: só reforço e movimento.');
+  if (state.turn.round <= 1) fail('Na primeira rodada só se coloca exércitos: ninguém ataca.');
   if (state.turn.phase !== 'attack') fail('Agora não é hora de atacar.');
+  const map = mapOf(state);
   const { from, to } = a;
-  if (!TERRITORY_BY_ID[from] || !TERRITORY_BY_ID[to]) fail('Território inválido.');
+  if (!hasTerr(map, from) || !hasTerr(map, to)) fail('Território inválido.');
   if (state.owner[from] !== pid) fail('O ataque precisa sair de um território seu.');
   if (state.owner[to] === pid) fail('Não dá para atacar um território seu.');
-  if (!TERRITORY_BY_ID[from].adj.includes(to)) fail('Os territórios não são vizinhos.');
+  if (!map.terr[from].adj.includes(to)) fail('Os territórios não são vizinhos.');
   if (state.armies[from] < 2) fail('É preciso ter pelo menos 2 exércitos para atacar.');
 
-  const maxDice = Math.min(3, state.armies[from] - 1);
+  const maxDice = Math.min(MAX_DICE, state.armies[from] - 1);
   let dice = a.dice == null ? maxDice : toInt(a.dice, 'dados');
   if (dice < 1 || dice > maxDice) fail(`Escolha de 1 a ${maxDice} dado(s).`);
 
   const defender = state.owner[to];
   for (;;) {
-    const dDice = Math.min(2, state.armies[to]);
     const ra = rollDice(state, dice);
-    const rd = rollDice(state, dDice);
+    const rd = rollDice(state, Math.min(MAX_DICE, state.armies[to]));
+    const pairs = Math.min(ra.length, rd.length);
     let lossA = 0;
-    let lossD = 0;
-    for (let i = 0; i < Math.min(ra.length, rd.length); i++) {
-      if (ra[i] > rd[i]) lossD++;
-      else lossA++;
-    }
+    for (let i = 0; i < pairs; i++) if (ra[i] <= rd[i]) lossA++; // empate: vence a defesa
+    const lossD = pairs - lossA;
     state.armies[from] -= lossA;
     state.armies[to] -= lossD;
     state.turn.lastRoll = { a: ra, d: rd, from, to };
@@ -406,26 +545,31 @@ function doAttack(state, pid, a) {
       return;
     }
     if (!a.blitz || state.armies[from] < 2) break;
-    dice = Math.min(3, state.armies[from] - 1);
+    dice = Math.min(MAX_DICE, state.armies[from] - 1);
   }
-  log(state, `${nameOf(state, pid)} atacou ${terrName(to)} a partir de ${terrName(from)}.`);
+  log(state, `${nameOf(state, pid)} atacou ${terrName(state, to)} a partir de ${terrName(state, from)}.`);
 }
 
 function conquer(state, pid, from, to, defender, diceUsed) {
   state.owner[to] = pid;
   state.turn.conquered = true;
-  const max = state.armies[from] - 1;
-  const min = Math.min(diceUsed, max);
-  // O mínimo já entra no território conquistado (revisão de dados): assim nenhum território
-  // com dono fica com 0 exércitos, nem no estado enviado aos jogadores durante a ocupação.
-  // `occupy n` continua sendo o total que passa (n entre min e max).
-  state.armies[from] -= min;
-  state.armies[to] = min;
-  state.turn.pending = { from, to, min, max };
-  state.turn.phase = 'occupy';
-  state._events.push({ type: 'conquer', terr: to, by: pid });
-  log(state, `${nameOf(state, pid)} conquistou ${terrName(to)}.`);
+  // O primeiro exército já entra na conquista: nenhum território com dono fica com 0.
+  // `occupy n` é o total que passa (de 1 até os dados usados).
+  const max = Math.min(diceUsed, state.armies[from] - 1);
+  state.armies[from] -= 1;
+  state.armies[to] = 1;
+  state._events.push({ type: 'conquer', terr: to, from, by: pid, prev: defender });
+  log(state, `${nameOf(state, pid)} conquistou ${terrName(state, to)}.`);
+  if (max > 1) {
+    state.turn.pending = { from, to, min: 1, max };
+    state.turn.phase = 'occupy';
+  } // com uma só opção não há o que perguntar: segue no ataque
 
+  const { region } = mapOf(state).terr[to];
+  if (ownsRegion(state, pid, region)) {
+    state._events.push({ type: 'region', region, by: pid });
+    log(state, `${nameOf(state, pid)} fechou a região ${mapOf(state).region[region].name}.`);
+  }
   if (territoriesOf(state, defender).length === 0) eliminate(state, defender, pid);
 }
 
@@ -438,11 +582,9 @@ function eliminate(state, who, by) {
   dead.cards = [];
   state._events.push({ type: 'eliminate', who, by });
   log(state, `${killer.name} eliminou ${dead.name}.`);
-  // Quem tinha que eliminar esse jogador e não foi quem eliminou passa a ter o objetivo 5.
+  // Quem tinha esse alvo e não foi quem eliminou passa a precisar de territórios.
   for (const p of state.players) {
-    if (p.id !== by && p.mission && p.mission.id === 7 && p.mission.targetId === who) {
-      p.mission = missionOf(5, state.players.length);
-    }
+    if (p.id !== by && p.mission && p.mission.type === 'eliminate' && p.mission.targetId === who) p.mission = countMission(state);
   }
 }
 
@@ -450,12 +592,13 @@ function doOccupy(state, pid, a) {
   if (state.turn.phase !== 'occupy') fail('Não há território para ocupar.');
   const { from, to, min, max } = state.turn.pending;
   const n = toInt(a.n, 'exércitos');
-  if (n < min || n > max) fail(`Mova entre ${min} e ${max} exército(s).`);
-  // `min` já foi movido na conquista.
+  if (n < min || n > max) fail(`Passe de ${min} a ${max} exércitos.`);
+  // O primeiro já entrou na conquista.
   state.armies[from] -= n - min;
   state.armies[to] += n - min;
   state.turn.pending = null;
   state.turn.phase = 'attack';
+  state._events.push({ type: 'occupy', who: pid, from, to, n });
 }
 
 function doEndAttack(state) {
@@ -463,79 +606,95 @@ function doEndAttack(state) {
   state.turn.phase = 'move';
 }
 
+// Vários movimentos por turno, um de cada vez, só entre vizinhos. Mover encerra os ataques.
 function doMove(state, pid, a) {
-  const { phase } = state.turn;
+  const { phase, arrived } = state.turn;
   if (phase !== 'attack' && phase !== 'move') fail('Agora não é hora de mover exércitos.');
+  const map = mapOf(state);
   const { from, to } = a;
-  if (!TERRITORY_BY_ID[from] || !TERRITORY_BY_ID[to]) fail('Território inválido.');
+  if (!hasTerr(map, from) || !hasTerr(map, to)) fail('Território inválido.');
   if (state.owner[from] !== pid || state.owner[to] !== pid) fail('Só dá para mover entre territórios seus.');
   if (from === to) fail('Escolha um destino diferente da origem.');
-  if (!moveTargets(state, from).includes(to)) fail('Não há caminho só por territórios seus até o destino.');
+  if (!map.terr[from].adj.includes(to)) fail('Só dá para mover para um território vizinho.');
+  const max = movableFrom(state, from);
+  if (max < 1) fail(state.armies[from] > 1 ? 'Esses exércitos já andaram neste turno.' : 'É preciso deixar 1 exército na origem.');
   const n = toInt(a.n, 'exércitos');
-  if (n < 1 || n > state.armies[from] - 1) fail(`Mova de 1 a ${state.armies[from] - 1} exército(s).`);
+  if (n < 1 || n > max) fail(`Mova de 1 a ${armiesWord(max)}.`);
   state.armies[from] -= n;
   state.armies[to] += n;
-  log(state, `${nameOf(state, pid)} moveu ${n} de ${terrName(from)} para ${terrName(to)}.`);
-  endTurn(state, pid);
+  arrived[to] = (arrived[to] || 0) + n;
+  state.turn.phase = 'move';
+  state._events.push({ type: 'move', who: pid, from, to, n });
+  log(state, `${nameOf(state, pid)} moveu ${n} de ${terrName(state, from)} para ${terrName(state, to)}.`);
 }
 
-// endTurn normal só no ataque/movimento. Com force:true (usado pelo anfitrião para
-// passar a vez de quem está offline) vale em qualquer fase: coloca o que falta e ocupa o mínimo.
+// endTurn normal só no ataque/movimento. Com force:true (tempo esgotado, ausente ou bot travado)
+// vale em qualquer fase: faz a troca obrigatória, coloca o que falta e ocupa o mínimo.
 function doEndTurn(state, pid, a) {
   const { phase } = state.turn;
   if (!a.force) {
-    if (phase === 'setup' || phase === 'reinforce') fail('Coloque todos os exércitos antes de encerrar o turno.');
+    if (phase === 'reinforce') fail('Coloque todos os exércitos antes de encerrar o turno.');
     if (phase === 'occupy') fail('Ocupe o território conquistado antes de encerrar o turno.');
-    endTurn(state, pid);
-    return;
-  }
-  if (phase === 'occupy') doOccupy(state, pid, { n: state.turn.pending.min });
-  if (phase === 'setup' || phase === 'reinforce') {
-    autoPlace(state, pid, state.turn.toPlace);
-    state.turn.toPlace = 0;
+  } else if (phase === 'occupy') {
+    doOccupy(state, pid, { n: state.turn.pending.min });
+  } else if (phase === 'reinforce') {
+    while (findPlayer(state, pid).cards.length >= 5) doTrade(state, pid, { cards: bestTradeSet(state, pid) });
+    autoPlace(state, pid);
     log(state, `${nameOf(state, pid)} teve os exércitos colocados automaticamente.`);
-    if (phase === 'setup') {
-      afterPlacingAll(state);
-      return;
-    }
   }
   endTurn(state, pid);
 }
 
-// Distribui exércitos um a um pelas fronteiras (ordem fixa, determinística).
-function autoPlace(state, pid, n) {
+// Distribui o que falta pelas fronteiras, um a um, respeitando o bônus de cada região.
+function autoPlace(state, pid) {
+  const map = mapOf(state);
   const mine = territoriesOf(state, pid);
-  const border = mine.filter((t) => enemyNeighbors(state, t).length > 0);
-  const list = border.length ? border : mine;
-  for (let i = 0; i < n; i++) state.armies[list[i % list.length]] += 1;
+  const spread = (list, total) => {
+    const border = list.filter((t) => enemyNeighbors(state, t).length > 0);
+    const dest = border.length ? border : list;
+    const each = Math.floor(total / dest.length);
+    dest.forEach((t, i) => {
+      const n = each + (i < total % dest.length ? 1 : 0);
+      if (n) putArmies(state, pid, t, n);
+    });
+  };
+  for (const [region, n] of Object.entries(state.turn.regional)) spread(mine.filter((t) => map.terr[t].region === region), n);
+  if (state.turn.free) spread(mine, state.turn.free);
 }
 
 function endTurn(state, pid) {
-  const p = findPlayer(state, pid);
   if (state.turn.conquered) {
-    p.cards.push(CARD_SYMBOLS[randInt(state, CARD_SYMBOLS.length)]);
-    state._events.push({ type: 'card', who: pid });
+    const card = drawCard(state);
+    if (card) {
+      findPlayer(state, pid).cards.push(card);
+      state._events.push({ type: 'card', who: pid });
+    }
   }
   // Próximo jogador vivo.
   const n = state.players.length;
-  let idx = state.turn.idx;
+  let { idx } = state.turn;
   for (let k = 0; k < n; k++) {
     idx = (idx + 1) % n;
     if (idx === 0) state.turn.round += 1;
     if (state.players[idx].alive) break;
   }
   state.turn.idx = idx;
-  beginTurn(state);
+  startTurn(state);
 }
 
-function beginTurn(state) {
+function startTurn(state) {
   const p = currentPlayer(state);
-  state.turn.phase = 'reinforce';
-  state.turn.toPlace = reinforcementsFor(state, p.id).total;
-  state.turn.conquered = false;
-  state.turn.pending = null;
-  state.turn.lastRoll = null;
-  state._turnEvent = true;
+  const r = reinforcementsFor(state, p.id);
+  Object.assign(state.turn, {
+    phase: 'reinforce',
+    free: r.base,
+    regional: Object.fromEntries(r.regions.map((g) => [g.id, g.bonus])),
+    arrived: {},
+    conquered: false,
+    pending: null,
+    lastRoll: null,
+  });
+  countToPlace(state);
   log(state, `Vez de ${p.name} (rodada ${state.turn.round}).`);
 }
 
@@ -546,14 +705,11 @@ function checkVictory(state, pid) {
   const alive = state.players.filter((x) => x.alive);
   let winner = null;
   if (alive.length === 1) winner = alive[0];
-  else if (state.mode === 'dominacao' && territoriesOf(state, pid).length === TERR_IDS.length) winner = p;
+  else if (state.mode === 'dominacao' && territoriesOf(state, pid).length === terrsOf(mapOf(state)).length) winner = p;
   else if (state.mode === 'objetivos' && missionDone(state, p)) winner = p;
   if (!winner) return;
 
-  if (state.turn.phase === 'occupy') {
-    // Fica com a ocupação mínima (já aplicada na conquista).
-    state.turn.pending = null;
-  }
+  state.turn.pending = null; // vitória no meio da ocupação: fica o mínimo, já aplicado
   state.turn.phase = 'over';
   state.winner = winner.id;
   state._events.push({ type: 'win', who: winner.id });
@@ -562,91 +718,117 @@ function checkVictory(state, pid) {
 
 // ---------- Bot ----------
 
-// Procura 3 cartas que formam troca válida; devolve os índices ou null.
-export function findTradeSet(cards) {
-  for (let i = 0; i < cards.length; i++) {
-    for (let j = i + 1; j < cards.length; j++) {
-      for (let k = j + 1; k < cards.length; k++) {
-        if (isValidSet([cards[i], cards[j], cards[k]])) return [i, j, k];
-      }
-    }
+// O que interessa ao bot: regiões e alvo do objetivo ou, sem isso, onde já é forte.
+function botPlan(state, p) {
+  const { REGIONS } = mapOf(state).data;
+  const m = p.mission;
+  const share = {};
+  for (const r of REGIONS) {
+    const terrs = terrsOf(mapOf(state)).filter((t) => t.region === r.id);
+    share[r.id] = terrs.filter((t) => state.owner[t.id] === p.id).length / terrs.length;
   }
-  return null;
+  const strongest = (skip) => REGIONS.filter((r) => share[r.id] < 1 && !skip.includes(r.id))
+    .sort((x, y) => share[y.id] * 4 + y.bonus * 0.1 - share[x.id] * 4 - x.bonus * 0.1).map((r) => r.id)[0];
+  const regions = new Set(m && m.type === 'regions' ? m.regions : []);
+  if (!m || m.type !== 'regions' || m.extra) {
+    const s = strongest([...regions]);
+    if (s) regions.add(s);
+  }
+  const mine = territoriesOf(state, p.id);
+  return {
+    share,
+    regions,
+    target: m && m.type === 'eliminate' ? m.targetId : null,
+    // Objetivo "2 ou mais em cada": passa a guarnecer quando já tem quase toda a terra.
+    garrison: !!m && m.type === 'count2' && mine.length >= m.count,
+  };
 }
 
-function maxEnemyArmies(state, t) {
+// Quanto vale conquistar `to` (sempre > 0).
+function prize(state, p, plan, to) {
+  const map = mapOf(state);
+  const { region } = map.terr[to];
+  const owner = state.owner[to];
+  let v = 1 + (plan.share[region] || 0);
+  if (plan.regions.has(region)) v += 1.5;
+  if (owner === plan.target) v += 2;
+  if (ownsRegion(state, owner, region)) v += 1.2; // tira o bônus do adversário
+  const left = territoriesOf(state, owner).length;
+  // Eliminar rende as cartas; mas não entrega o objetivo de quem caça este jogador (não se sabe quem é).
+  if (left <= 3) v += (4 - left) * 0.6 + findPlayer(state, owner).cards.length * 0.2;
+  return v;
+}
+
+function threat(state, t) {
   return enemyNeighbors(state, t).reduce((m, n) => Math.max(m, state.armies[n]), 0);
 }
 
-// Regiões e alvos que interessam ao bot (pelo objetivo ou, sem ele, onde já é forte).
-function botFocus(state, p) {
-  const m = p.mission;
-  if (m && m.id === 7) return { regions: new Set(), target: m.targetId };
-  if (m && MISSIONS[m.id].regions) return { regions: new Set(MISSIONS[m.id].regions), target: null };
-  let best = null;
-  let bestShare = -1;
-  for (const r of REGIONS) {
-    const terrs = TERRITORIES.filter((t) => t.region === r.id);
-    const share = terrs.filter((t) => state.owner[t.id] === p.id).length / terrs.length;
-    if (share < 1 && share > bestShare) { bestShare = share; best = r.id; }
+function bestPlacement(state, p, plan) {
+  let options = placeTargets(state);
+  // Gasta antes os exércitos presos a uma região.
+  const locked = Object.keys(state.turn.regional)[0];
+  if (locked) options = options.filter((t) => mapOf(state).terr[t].region === locked);
+  const n = locked ? state.turn.regional[locked] : state.turn.free;
+  if (plan.garrison) {
+    const thin = options.filter((t) => state.armies[t] === 1);
+    if (thin.length) return { terr: thin[0], n: 1 };
   }
-  return { regions: new Set(best ? [best] : []), target: null };
-}
-
-function interest(state, focus, terr) {
-  let s = 0;
-  if (focus.regions.has(TERRITORY_BY_ID[terr].region)) s += 3;
-  if (focus.target && state.owner[terr] === focus.target) s += 3;
-  return s;
-}
-
-function bestPlacement(state, p, focus) {
-  const mine = territoriesOf(state, p.id);
-  const border = mine.filter((t) => enemyNeighbors(state, t).length > 0);
-  const list = border.length ? border : mine;
-  let best = list[0];
+  const border = options.filter((t) => enemyNeighbors(state, t).length > 0);
+  let best = (border.length ? border : options)[0];
   let bestScore = -Infinity;
-  for (const t of list) {
-    const enemies = enemyNeighbors(state, t);
-    const weak = enemies.filter((n) => state.armies[n] <= 2).length;
-    const focusN = enemies.reduce((m, n) => Math.max(m, interest(state, focus, n)), 0);
-    const score = focusN * 2 + weak + interest(state, focus, t) + (maxEnemyArmies(state, t) - state.armies[t]) * 0.5;
+  for (const t of border) {
+    const a = state.armies[t] + n;
+    let score = 0;
+    for (const e of enemyNeighbors(state, t)) score = Math.max(score, conquerChance(a, state.armies[e]) * prize(state, p, plan, e));
+    score += Math.min(2, Math.max(0, threat(state, t) - state.armies[t]) * 0.15);
+    if (plan.regions.has(mapOf(state).terr[t].region)) score += 0.3;
     if (score > bestScore) { bestScore = score; best = t; }
   }
-  return best;
+  return { terr: best, n: n > 11 ? Math.ceil(n / 2) : n };
 }
 
-function bestAttack(state, p, focus) {
-  const loose = state.turn.round > 25; // partidas longas: o bot fica mais ousado
+function bestAttack(state, p, plan) {
+  const { round, conquered } = state.turn;
+  // Exige boa chance; sem carta ainda neste turno, arrisca mais. Da rodada 12 em diante a
+  // exigência cai até zero, para duas pilhas grandes frente a frente não travarem a partida.
+  const min = (conquered ? 0.66 : 0.5) - Math.max(0, round - 12) * 0.025;
   let best = null;
   let bestScore = -Infinity;
   for (const from of territoriesOf(state, p.id)) {
-    const a = state.armies[from];
-    if (a < 2) continue;
+    if (state.armies[from] < 2) continue;
     for (const to of enemyNeighbors(state, from)) {
-      const d = state.armies[to];
-      const ok = a >= 2 * d || a >= d + 3 || (loose && a > d + 1);
-      if (!ok) continue;
-      const score = (a - d) + interest(state, focus, to) * 2;
+      const chance = conquerChance(state.armies[from], state.armies[to]);
+      if (chance < min) continue;
+      const score = chance * prize(state, p, plan, to) - Math.min(1, state.armies[to] * 0.05);
       if (score > bestScore) { bestScore = score; best = { from, to }; }
     }
   }
   return best;
 }
 
-function bestMove(state, p) {
+// Leva exércitos do interior para a fronteira, um passo por vez.
+function bestMove(state, p, plan) {
+  const map = mapOf(state);
   const mine = territoriesOf(state, p.id);
-  const interior = mine
-    .filter((t) => state.armies[t] >= 2 && enemyNeighbors(state, t).length === 0)
-    .sort((x, y) => state.armies[y] - state.armies[x]);
-  for (const from of interior) {
-    const dests = moveTargets(state, from).filter((t) => enemyNeighbors(state, t).length > 0);
-    if (!dests.length) continue;
-    let to = dests[0];
-    for (const t of dests) {
-      if (maxEnemyArmies(state, t) - state.armies[t] > maxEnemyArmies(state, to) - state.armies[to]) to = t;
+  const dist = Object.fromEntries(mine.filter((t) => enemyNeighbors(state, t).length).map((t) => [t, 0]));
+  const queue = Object.keys(dist);
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const n of map.terr[cur].adj) if (state.owner[n] === p.id && !(n in dist)) { dist[n] = dist[cur] + 1; queue.push(n); }
+  }
+  for (const from of mine) {
+    let n = movableFrom(state, from);
+    if (plan.garrison) {
+      const thin = state.armies[from] > 2 && n > 0 && moveTargets(state, from).find((t) => state.armies[t] === 1);
+      if (thin) return { type: 'move', from, to: thin, n: 1 };
+      n = Math.min(n, state.armies[from] - 2);
     }
-    return { type: 'move', from, to, n: state.armies[from] - 1 };
+    if (n < 1 || !dist[from]) continue;
+    const next = moveTargets(state, from).filter((t) => dist[t] < dist[from]);
+    if (!next.length) continue;
+    const need = (t) => threat(state, t) - state.armies[t];
+    const to = next.reduce((b, t) => (need(t) > need(b) ? t : b));
+    return { type: 'move', from, to, n };
   }
   return null;
 }
@@ -656,27 +838,23 @@ export function botAction(state, playerId) {
   const { phase } = state.turn;
   const p = currentPlayer(state);
   if (phase === 'over' || !p || p.id !== playerId) return null;
-  const focus = botFocus(state, p);
+  const plan = botPlan(state, p);
 
-  if (phase === 'setup') {
-    const n = Math.min(state.turn.toPlace, Math.max(3, Math.ceil(state.turn.toPlace / 2)));
-    return { type: 'place', terr: bestPlacement(state, p, focus), n };
-  }
   if (phase === 'reinforce') {
-    const set = findTradeSet(p.cards);
+    const set = bestTradeSet(state, p.id);
     if (set) return { type: 'trade', cards: set };
-    return { type: 'place', terr: bestPlacement(state, p, focus), n: state.turn.toPlace };
+    return { type: 'place', ...bestPlacement(state, p, plan) };
   }
   if (phase === 'occupy') {
-    const { from, min, max } = state.turn.pending;
-    const stillExposed = enemyNeighbors(state, from).length > 0;
-    const keep = stillExposed ? Math.min(maxEnemyArmies(state, from), Math.floor(max / 2)) : 0;
-    return { type: 'occupy', n: Math.max(min, Math.min(max, max - keep)) };
+    const { from, to, max } = state.turn.pending;
+    // Avança com tudo, a não ser que a origem fique exposta e o destino não.
+    const n = enemyNeighbors(state, from).length && !enemyNeighbors(state, to).length ? 1 : max;
+    return { type: 'occupy', n };
   }
   if (phase === 'attack') {
-    const atk = bestAttack(state, p, focus);
-    if (atk) return { type: 'attack', from: atk.from, to: atk.to };
+    const atk = bestAttack(state, p, plan);
+    if (atk) return { type: 'attack', ...atk, blitz: true };
   }
-  // ataque sem opções ou fase de movimento
-  return bestMove(state, p) || { type: 'endTurn' };
+  // Ataque sem opções ou fase de movimento.
+  return bestMove(state, p, plan) || { type: 'endTurn' };
 }

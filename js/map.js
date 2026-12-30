@@ -1,17 +1,19 @@
-// Conquista das Américas — mapa interativo em SVG (Front-end 1).
-// createMap(container, { geo, data }) -> { render, onTap, animate, focus, resetView, destroy }
-// Sem dependências. Recebe a geometria (geo) e os dados (data = módulo map-data.js) por parâmetro.
+// Conquista — mapa interativo em SVG, para qualquer mapa de js/maps/.
+// e peças para os efeitos (js/fx.js): pointOf, badgeOf, wave, glow.
+// Serve para qualquer mapa: recebe a geometria (geo) e os dados (data) por parâmetro.
+
+import { PLAYER_COLORS } from './constants.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const MIN_K = 1;
-const MAX_K = 4;
+const BASE_MAX_K = 4; // mapas apertados ampliam mais (ver measure)
 const TAP_SLOP = 8; // px: abaixo disso é toque, acima é arraste
 const DOUBLE_TAP_MS = 320;
 const DOUBLE_TAP_DIST = 30;
 const BADGE_R = 14; // raio do selo em px de tela
 const BADGE_HIT = 22; // raio da área de toque do selo (44 px de diâmetro)
 const NAME_ZOOM = 2; // nomes dos territórios aparecem a partir deste zoom
-const FX_MS = 560;
+const MIN_BADGE = 0.62; // menor escala do selo quando os territórios ficam apertados
 
 function el(tag, attrs, parent) {
   const n = document.createElementNS(NS, tag);
@@ -31,15 +33,14 @@ function ensureStylesheet() {
 }
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export function createMap(container, { geo, data }) {
+export function createMap(container, { geo, data, name = '' }) {
   ensureStylesheet();
   const [vbX, vbY, vbW, vbH] = String(geo.VIEWBOX).trim().split(/[\s,]+/).map(Number);
   const territories = data.TERRITORIES || [];
   const regionTint = Object.fromEntries((data.REGIONS || []).map((r) => [r.id, r.tint]));
-  const colorById = Object.fromEntries((data.PLAYER_COLORS || []).map((c) => [c.id, c.hex]));
-  const palette = (data.PLAYER_COLORS || []).map((c) => c.hex);
+  const colorById = Object.fromEntries(PLAYER_COLORS.map((c) => [c.id, c.hex]));
+  const palette = PLAYER_COLORS.map((c) => c.hex);
   const reduceMQ = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
   const reduced = () => !!(reduceMQ && reduceMQ.matches);
 
@@ -49,7 +50,7 @@ export function createMap(container, { geo, data }) {
     viewBox: `${vbX} ${vbY} ${vbW} ${vbH}`,
     preserveAspectRatio: 'xMidYMid meet',
     role: 'img',
-    'aria-label': 'Mapa das Américas',
+    'aria-label': `Mapa: ${name}`,
   });
   const view = el('g', { class: 'cm-view' }, svg);
   const decor = geo.DECOR || {};
@@ -62,8 +63,8 @@ export function createMap(container, { geo, data }) {
   const landG = el('g', { class: 'cm-land' }, view);
   const dimG = el('g', { class: 'cm-dim-layer' }, view);
   const outlineG = el('g', { class: 'cm-outline-layer' }, view);
+  const waveG = el('g', { class: 'cm-wave-layer' }, view);
   const badgeG = el('g', { class: 'cm-badges' }, view);
-  const fxG = el('g', { class: 'cm-fx' }, view);
 
   const T = {}; // id -> { path, dim, outline, badge, ring, mine, num, name, x, y, last:{} }
   for (const t of territories) {
@@ -82,13 +83,19 @@ export function createMap(container, { geo, data }) {
     const mine = el('circle', { class: 'cm-badge-mine', r: BADGE_R + 3.5, fill: 'none', opacity: 0 }, core);
     const ring = el('circle', { class: 'cm-badge-ring', r: BADGE_R, fill: '#fff', 'stroke-width': 2.6 }, core);
     const num = el('text', { class: 'cm-badge-num', 'text-anchor': 'middle', dy: '0.36em' }, core);
-    const name = el('text', { class: 'cm-badge-name', 'text-anchor': 'middle', y: BADGE_R + 13, opacity: 0 }, inner);
-    name.textContent = t.name;
-    T[t.id] = { t, path, dim, outline, badge, inner, ring, mine, num, name, x, y, last: {} };
+    const label = el('text', { class: 'cm-badge-name', 'text-anchor': 'middle', y: BADGE_R + 13, opacity: 0 }, inner);
+    label.textContent = t.name;
+    T[t.id] = { t, path, dim, outline, badge, core, ring, mine, num, x, y, d: shape.d, last: {} };
   }
   container.appendChild(svg);
 
+  // Distância de cada selo ao vizinho mais próximo, em unidades do viewBox.
+  const gaps = Object.values(T).map((a) => Math.min(...Object.values(T).filter((b) => b !== a).map((b) => Math.hypot(a.x - b.x, a.y - b.y)))).sort((a, b) => a - b);
+  const minGap = gaps[0] || 100;
+  const tightGap = gaps[Math.floor(gaps.length * 0.2)] || minGap;
+
   // ---------- Vista (zoom/pan) ----------
+  let maxK = BASE_MAX_K;
   let k = 1;
   let tx = 0;
   let ty = 0;
@@ -112,6 +119,8 @@ export function createMap(container, { geo, data }) {
     const aw = Math.max(1, cw - l - r);
     const ah = Math.max(1, ch - t - b);
     upp = Math.max(vbW / aw, vbH / ah);
+    // Zoom máximo que separa até os dois selos mais próximos.
+    maxK = clamp((BADGE_R * 2.4 * upp) / minGap, BASE_MAX_K, 9);
     // área livre (sem HUD) onde o mapa inteiro cabe com zoom 1
     vis = { x: vbX - (aw * upp - vbW) / 2, y: vbY - (ah * upp - vbH) / 2, w: aw * upp, h: ah * upp };
     // o viewBox cobre a tela toda, com a área livre na posição certa
@@ -130,16 +139,18 @@ export function createMap(container, { geo, data }) {
     else ty = clamp(ty, vis.y + vis.h - ch - cy0, vis.y - cy0);
   }
 
+  // Selos encolhem um pouco quando o mapa inteiro aparece apertado e voltam ao normal com zoom.
+  const badgeFactor = (zoom) => clamp((tightGap * zoom) / upp / (BADGE_R * 2.1), MIN_BADGE, 1);
+
   let lastBadgeScale = 0;
   function applyView() {
     clampPan();
     view.setAttribute('transform', `translate(${tx.toFixed(2)} ${ty.toFixed(2)}) scale(${k.toFixed(4)})`);
-    const s = upp / k;
+    const s = (upp / k) * badgeFactor(k);
     if (Math.abs(s - lastBadgeScale) > 1e-6) {
       lastBadgeScale = s;
       const sf = s.toFixed(5);
       for (const id in T) T[id].badge.setAttribute('transform', `translate(${T[id].x} ${T[id].y}) scale(${sf})`);
-      for (const f of fxG.children) f.setAttribute('transform', `translate(${f.dataset.x} ${f.dataset.y}) scale(${sf})`);
     }
     svg.classList.toggle('is-zoomed', k >= NAME_ZOOM - 0.01);
     svg.dataset.zoom = k.toFixed(3);
@@ -158,7 +169,7 @@ export function createMap(container, { geo, data }) {
 
   function zoomAt(newK, svgPt) {
     const c = svgToContent(svgPt);
-    k = clamp(newK, MIN_K, MAX_K);
+    k = clamp(newK, MIN_K, maxK);
     tx = svgPt.x - c.x * k;
     ty = svgPt.y - c.y * k;
     applyView();
@@ -173,7 +184,7 @@ export function createMap(container, { geo, data }) {
     stopAnim();
     // calcula destino já limitado
     const save = [k, tx, ty];
-    k = clamp(toK, MIN_K, MAX_K);
+    k = clamp(toK, MIN_K, maxK);
     tx = toTx;
     ty = toTy;
     clampPan();
@@ -199,7 +210,7 @@ export function createMap(container, { geo, data }) {
   }
 
   function centerOn(x, y, toK) {
-    const kk = clamp(toK, MIN_K, MAX_K);
+    const kk = clamp(toK, MIN_K, maxK);
     const cx = vis.x + vis.w / 2;
     const cy = vis.y + vis.h / 2;
     animateView(kk, cx - x * kk, cy - y * kk);
@@ -213,6 +224,35 @@ export function createMap(container, { geo, data }) {
     const r = T[terrId];
     if (!r) return;
     centerOn(r.x, r.y, Math.max(k, 2));
+  }
+
+  // Enquadra um grupo de territórios (só aproxima, nunca afasta).
+  function fit(ids) {
+    const pts = ids.map((id) => T[id]).filter(Boolean);
+    if (!pts.length) return;
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    const pad = 60 * upp;
+    const zoom = Math.min(vis.w / (x1 - x0 + pad), vis.h / (y1 - y0 + pad), 3.2);
+    if (zoom > k * 1.15) centerOn((x0 + x1) / 2, (y0 + y1) / 2, zoom);
+  }
+
+  // Só mexe na vista se algum dos territórios estiver fora da área livre.
+  function reveal(ids) {
+    const pts = ids.map((id) => T[id]).filter(Boolean);
+    const m = BADGE_R * upp;
+    const hidden = pts.some((p) => {
+      const x = p.x * k + tx;
+      const y = p.y * k + ty;
+      return x < vis.x + m || x > vis.x + vis.w - m || y < vis.y + m || y > vis.y + vis.h - m;
+    });
+    if (!hidden) return;
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const w = Math.max(...xs) - Math.min(...xs) + 4 * m;
+    const h = Math.max(...ys) - Math.min(...ys) + 4 * m;
+    centerOn((Math.max(...xs) + Math.min(...xs)) / 2, (Math.max(...ys) + Math.min(...ys)) / 2, Math.min(k, vis.w / w, vis.h / h));
   }
 
   // ---------- Toque ----------
@@ -293,7 +333,7 @@ export function createMap(container, { geo, data }) {
       const [a, b] = pts;
       const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
       const mid = clientToSvg((a.x + b.x) / 2, (a.y + b.y) / 2);
-      k = clamp((gesture.k0 * d) / gesture.d0, MIN_K, MAX_K);
+      k = clamp((gesture.k0 * d) / gesture.d0, MIN_K, maxK);
       tx = mid.x - gesture.c.x * k;
       ty = mid.y - gesture.c.y * k;
       applyView();
@@ -390,8 +430,6 @@ export function createMap(container, { geo, data }) {
   onResize();
 
   // ---------- Render ----------
-  let lastState = null;
-
   function playerColor(state, pid) {
     if (pid == null || !state || !state.players) return null;
     const i = state.players.findIndex((p) => p.id === pid);
@@ -409,11 +447,11 @@ export function createMap(container, { geo, data }) {
   }
 
   function render(state, opts = {}) {
-    lastState = state;
     const selected = opts.selected || null;
     const targets = new Set(opts.targets || []);
     const myId = opts.myId == null ? null : opts.myId;
-    const hasSel = !!selected;
+    // dim: escurece o que não é seleção nem alvo (por padrão, quando há seleção).
+    const dim = opts.dim == null ? !!selected : !!opts.dim;
     const owner = (state && state.owner) || {};
     const armies = (state && state.armies) || {};
     for (const id in T) {
@@ -436,16 +474,16 @@ export function createMap(container, { geo, data }) {
       const isSel = id === selected;
       const isTgt = !isSel && targets.has(id);
       const isMine = myId != null && pid === myId;
-      const state3 = `${isSel ? 's' : ''}${isTgt ? 't' : ''}${hasSel && !isSel && !isTgt ? 'd' : ''}${isMine ? 'm' : ''}`;
+      const state3 = `${isSel ? 's' : ''}${isTgt ? 't' : ''}${dim && !isSel && !isTgt ? 'd' : ''}${isMine ? 'm' : ''}`;
       set(r, 'cls', state3, () => {
         r.outline.classList.toggle('is-selected', isSel);
         r.outline.classList.toggle('is-target', isTgt);
-        r.dim.classList.toggle('is-dim', hasSel && !isSel && !isTgt);
+        r.dim.classList.toggle('is-dim', dim && !isSel && !isTgt);
         r.path.classList.toggle('is-selected', isSel);
         r.path.classList.toggle('is-target', isTgt);
         r.badge.classList.toggle('is-selected', isSel);
         r.badge.classList.toggle('is-target', isTgt);
-        r.badge.classList.toggle('is-dim', hasSel && !isSel && !isTgt);
+        r.badge.classList.toggle('is-dim', dim && !isSel && !isTgt);
         r.badge.classList.toggle('is-mine', isMine);
         r.path.classList.toggle('is-mine', isMine);
       });
@@ -454,71 +492,41 @@ export function createMap(container, { geo, data }) {
     const sel = selected && T[selected];
     if (sel && outlineG.lastChild !== sel.outline) outlineG.appendChild(sel.outline);
     if (sel && badgeG.lastChild !== sel.badge) badgeG.appendChild(sel.badge);
-    svg.classList.toggle('has-selection', hasSel);
+    svg.classList.toggle('has-selection', !!selected);
   }
 
-  // ---------- Animações ----------
-  function restartClass(node, cls) {
-    node.classList.remove(cls);
-    // força reflow para reiniciar a animação CSS
-    void node.getBoundingClientRect();
-    node.classList.add(cls);
+  // ---------- Peças para os efeitos (js/fx.js) ----------
+  // Centro do selo em px, relativo ao contêiner do mapa.
+  function pointOf(id) {
+    const r = T[id];
+    const m = r && view.getScreenCTM();
+    if (!m) return null;
+    const box = container.getBoundingClientRect();
+    return { x: r.x * m.a + m.e - box.left, y: r.y * m.d + m.f - box.top };
   }
 
-  function floatText(id, text, kind) {
+  // Onda da cor nova cobrindo o território a partir do centro.
+  let waveSeq = 0;
+  function wave(id, color, ms) {
     const r = T[id];
     if (!r) return;
-    const g = el('g', { class: `cm-float cm-float-${kind}` }, fxG);
-    g.dataset.x = r.x;
-    g.dataset.y = r.y;
-    g.setAttribute('transform', `translate(${r.x} ${r.y}) scale(${(upp / k).toFixed(5)})`);
-    const t = el('text', { 'text-anchor': 'middle', x: BADGE_R + 6, y: -BADGE_R + 2 }, g);
-    t.textContent = text;
-    setTimeout(() => g.remove(), FX_MS + 40);
+    const cid = `cm-wave-${(waveSeq += 1)}`;
+    const g = el('g', {}, waveG);
+    el('path', { d: r.d }, el('clipPath', { id: cid }, g));
+    const box = r.path.getBBox();
+    const far = Math.max(Math.hypot(r.x - box.x, r.y - box.y), Math.hypot(box.x + box.width - r.x, box.y + box.height - r.y), box.width, box.height);
+    const c = el('circle', { class: 'cm-wave', cx: r.x, cy: r.y, r: far, fill: color }, el('g', { 'clip-path': `url(#${cid})` }, g));
+    c.animate([{ transform: 'scale(0.05)' }, { transform: 'scale(1)' }], { duration: ms, easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)', fill: 'both' });
+    setTimeout(() => g.remove(), ms + 260); // o mapa já trocou a cor por baixo
   }
 
-  function animate(events) {
-    if (!events || !events.length || reduced()) return Promise.resolve();
-    const pulse = new Set();
-    const loss = {};
-    const flash = new Set();
-    for (const ev of events) {
-      if (!ev) continue;
-      if (ev.type === 'roll') {
-        pulse.add(ev.from);
-        pulse.add(ev.to);
-        if (ev.lossA) loss[ev.from] = (loss[ev.from] || 0) + ev.lossA;
-        if (ev.lossD) loss[ev.to] = (loss[ev.to] || 0) + ev.lossD;
-      } else if (ev.type === 'conquer') {
-        flash.add(ev.terr);
-      } else if (ev.type === 'win' && lastState && lastState.owner) {
-        for (const id in lastState.owner) if (lastState.owner[id] === ev.who) pulse.add(id);
-      } else if (ev.type === 'eliminate' && lastState && lastState.owner) {
-        for (const id in lastState.owner) if (lastState.owner[id] === ev.by) pulse.add(id);
-      }
-    }
-    if (!pulse.size && !flash.size && !Object.keys(loss).length) return Promise.resolve();
-    for (const id of pulse) {
-      const r = T[id];
-      if (!r) continue;
-      restartClass(r.outline, 'fx-pulse');
-      restartClass(r.badge, 'fx-pop');
-    }
-    for (const id of flash) {
-      const r = T[id];
-      if (!r) continue;
-      pulse.delete(id);
-      restartClass(r.dim, 'fx-flash');
-      restartClass(r.badge, 'fx-pop');
-    }
-    for (const id in loss) floatText(id, `−${loss[id]}`, 'loss');
-    return wait(FX_MS).then(() => {
-      for (const id in T) {
-        T[id].outline.classList.remove('fx-pulse');
-        T[id].badge.classList.remove('fx-pop');
-        T[id].dim.classList.remove('fx-flash');
-      }
-    });
+  // Brilho de região fechada.
+  function glow(id, ms) {
+    const r = T[id];
+    if (!r) return;
+    const p = el('path', { class: 'cm-glow', d: r.d, 'vector-effect': 'non-scaling-stroke' }, waveG);
+    p.animate([{ opacity: 0 }, { opacity: 0.85, offset: 0.25 }, { opacity: 0 }], { duration: ms, easing: 'ease-out', fill: 'both' });
+    setTimeout(() => p.remove(), ms + 40);
   }
 
   function onTap(cb) {
@@ -540,12 +548,24 @@ export function createMap(container, { geo, data }) {
   return {
     render,
     onTap,
-    animate,
     focus,
+    fit,
+    reveal,
+    pointOf,
+    badgeOf: (id) => (T[id] ? T[id].core : null),
+    wave,
+    glow,
     resetView,
     destroy,
     get zoom() {
       return k;
+    },
+    get maxZoom() {
+      return maxK;
+    },
+    // Territórios pequenos demais para tocar com conforto sem ampliar.
+    get crowded() {
+      return badgeFactor(1) < 0.85;
     },
     el: svg,
   };

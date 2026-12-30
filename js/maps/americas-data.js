@@ -2,11 +2,11 @@
 // Mapa original: divisão própria das Américas em 29 territórios e 5 regiões.
 
 export const REGIONS = [
-  { id: 'norte', name: 'América do Norte', bonus: 5, tint: '#dfe7f0' },
-  { id: 'central', name: 'América Central e Caribe', bonus: 3, tint: '#efe6d8' },
-  { id: 'andino', name: 'Norte Andino', bonus: 3, tint: '#e3ecdf' },
-  { id: 'brasil', name: 'Brasil', bonus: 3, tint: '#e9e2ee' },
-  { id: 'cone', name: 'Cone Sul', bonus: 4, tint: '#f0e1df' },
+  { id: 'norte', name: 'América do Norte', bonus: 5, tint: '#cddded' },
+  { id: 'central', name: 'América Central e Caribe', bonus: 3, tint: '#f1dfbd' },
+  { id: 'andino', name: 'Norte Andino', bonus: 3, tint: '#cfe3cf' },
+  { id: 'brasil', name: 'Brasil', bonus: 3, tint: '#ddd3ea' },
+  { id: 'cone', name: 'Cone Sul', bonus: 4, tint: '#efd0cb' },
 ];
 
 export const TERRITORIES = [
@@ -50,27 +50,18 @@ export const TERRITORIES = [
 export const SEA_LINKS = [
   ['groenlandia', 'noroeste-canada'],
   ['groenlandia', 'leste-canada'],
+  ['noroeste-canada', 'leste-canada'],
   ['eua-leste', 'cuba-antilhas'],
   ['mexico-sul', 'cuba-antilhas'],
   ['cuba-antilhas', 'pequenas-antilhas'],
   ['pequenas-antilhas', 'venezuela'],
 ];
 
-export const PLAYER_COLORS = [
-  { id: 'vermelho', name: 'Vermelho', hex: '#d64933' },
-  { id: 'azul', name: 'Azul', hex: '#2f6fb3' },
-  { id: 'verde', name: 'Verde', hex: '#2e9e6a' },
-  { id: 'amarelo', name: 'Amarelo', hex: '#e0a21b' },
-  { id: 'roxo', name: 'Roxo', hex: '#7a5cc2' },
-  { id: 'grafite', name: 'Grafite', hex: '#3b3f46' },
+// Objetivos de região deste mapa (os de contagem e eliminação são gerados pelo engine).
+export const MISSIONS = [
+  { id: 'r1', type: 'regions', regions: ['norte', 'brasil'], extra: 0 },
+  { id: 'r2', type: 'regions', regions: ['central', 'andino', 'cone'], extra: 0 },
+  { id: 'r3', type: 'regions', regions: ['brasil', 'cone'], extra: 1 },
+  { id: 'r4', type: 'regions', regions: ['norte', 'andino'], extra: 0 },
+  { id: 'r5', type: 'regions', regions: ['norte', 'cone'], extra: 0 },
 ];
-
-export const SETUP_ARMIES = { 2: 14, 3: 12, 4: 10, 5: 8, 6: 6 };
-// Compensação da vantagem de jogar primeiro (revisão de dados): no posicionamento
-// inicial, o jogador na posição i (0 = primeiro) recebe i * SETUP_POSITION_BONUS[n] a mais.
-export const SETUP_POSITION_BONUS = { 2: 4, 3: 1, 4: 1, 5: 0, 6: 0 };
-export const CARD_SYMBOLS = ['sol', 'montanha', 'onda'];
-export const TRADE_VALUES = [4, 6, 8, 10, 12, 15];
-
-export const TERRITORY_BY_ID = Object.fromEntries(TERRITORIES.map((t) => [t.id, t]));
-export const REGION_BY_ID = Object.fromEntries(REGIONS.map((r) => [r.id, r]));

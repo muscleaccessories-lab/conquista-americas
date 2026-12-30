@@ -1,14 +1,13 @@
 // Revisão de dados (node --test): mapa x geometria, nomes, dados, equilíbrio e invariantes do estado.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  createGame, applyAction, botAction, missionCount, missionTotal, setupArmiesFor,
-} from '../js/engine.js';
-import {
-  TERRITORIES, REGIONS, SEA_LINKS, SETUP_ARMIES, TERRITORY_BY_ID,
-} from '../js/map-data.js';
-import { SHAPES } from '../js/map-geo.js';
+import { createGame, applyAction, botAction, missionNumbers, lossOdds, conquerChance } from '../js/engine.js';
+import { MAPS, getMap } from '../js/maps/index.js';
 
+const americas = getMap('americas');
+const { TERRITORIES, REGIONS, SEA_LINKS } = americas.data;
+const TERRITORY_BY_ID = americas.terr;
+const { SHAPES } = await americas.loadGeo();
 const IDS = TERRITORIES.map((t) => t.id);
 const players = (n, bots = true) => Array.from({ length: n }, (_, i) => ({ id: `p${i}`, name: `J${i}`, isBot: bots }));
 const pairKey = (a, b) => [a, b].sort().join('|');
@@ -159,17 +158,19 @@ test('dados: o engine resolve cada rolagem pela SPEC e a distribuição empíric
   const N = 12000;
   const faceCount = Array(7).fill(0);
   let faces = 0;
-  for (const [aDice, dDice] of [[1, 1], [2, 1], [3, 1], [1, 2], [2, 2], [3, 2]]) {
+  for (const [aDice, dDice] of [[1, 1], [2, 1], [3, 1], [1, 2], [2, 2], [3, 2], [1, 3], [2, 3], [3, 3]]) {
     const s0 = createGame({ players: players(2, false), seed: 77 });
+    s0.players.sort((a, b) => a.id.localeCompare(b.id));
     for (const t of IDS) { s0.owner[t] = 'p1'; s0.armies[t] = 1; }
     s0.owner.colombia = 'p0';
-    s0.turn = { idx: 0, round: 2, phase: 'attack', toPlace: 0, conquered: false, pending: null, lastRoll: null };
+    s0.turn = { idx: 0, round: 2, phase: 'attack', free: 0, regional: {}, toPlace: 0, arrived: {}, conquered: false, pending: null, lastRoll: null };
     const exact = exactLosses(aDice, dDice);
+    lossOdds(aDice, dDice).forEach((v, k) => assert.ok(Math.abs(v - exact[k]) < 1e-12, 'tabela do engine'));
     const seen = Array(exact.length).fill(0);
     let rngState = 12345 + aDice * 10 + dDice;
     for (let i = 0; i < N; i++) {
       s0.armies.colombia = 10;
-      s0.armies.venezuela = dDice; // 1 exército = 1 dado de defesa; 2+ = 2 dados
+      s0.armies.venezuela = dDice; // a defesa rola 1 dado por exército, até 3
       s0.rng = rngState;
       const { state, events } = applyAction(s0, 'p0', { type: 'attack', from: 'colombia', to: 'venezuela', dice: aDice });
       rngState = state.rng;
@@ -196,84 +197,59 @@ test('dados: o engine resolve cada rolagem pela SPEC e a distribuição empíric
 
 // ---------- 3. Equilíbrio ----------
 
-function playBots(n, mode, seed) {
-  let s = createGame({ players: players(n), mode, seed });
-  const startMission = s.players.map((p) => (p.mission ? p.mission.id : null));
+function playBots(n, mode, seed, mapId) {
+  let s = createGame({ players: players(n), mode, seed, mapId });
   for (let k = 0; s.turn.phase !== 'over'; k++) {
     if (k > 30000) throw new Error('partida travada');
     const pid = s.players[s.turn.idx].id;
     s = applyAction(s, pid, botAction(s, pid)).state;
   }
-  return { s, winnerIdx: s.players.findIndex((p) => p.id === s.winner), startMission };
+  return { s, winnerIdx: s.players.findIndex((p) => p.id === s.winner) };
 }
 
-test('equilíbrio: 2 e 3 jogadores (objetivos) duram ~6 rodadas e ninguém vence na rodada 1', () => {
-  for (const [n, minAvg] of [[2, 5.4], [3, 5.8]]) {
-    const G = 150;
+// Objetivos: ritmo parecido ao do gênero, sem vencedor na rodada 1 e sem dono certo da partida.
+test('equilíbrio: duração e vantagem de quem começa ficam em faixas aceitáveis em todos os mapas', () => {
+  const G = 60;
+  for (const map of MAPS) for (const [n, maxFirst] of [[2, 0.82], [3, 0.55], [4, 0.45]]) {
     let sum = 0; let first = 0; let early = 0;
     for (let g = 0; g < G; g++) {
-      const { s, winnerIdx } = playBots(n, 'objetivos', 5000 + g * 7919);
+      const { s, winnerIdx } = playBots(n, 'objetivos', 5000 + g * 7919, map.id);
       assert.ok(s.turn.round >= 2, 'a rodada 1 não tem ataques: ninguém vence nela');
       sum += s.turn.round;
       if (winnerIdx === 0) first++;
       if (s.turn.round <= 2) early++;
     }
-    assert.ok(sum / G >= minAvg, `${n} jogadores: média de ${(sum / G).toFixed(1)} rodadas`);
-    assert.ok(first / G < (n === 2 ? 0.8 : 0.45), `${n} jogadores: primeiro vence ${(100 * first / G).toFixed(0)}%`);
-    assert.ok(early / G < 0.15, `${n} jogadores: ${(100 * early / G).toFixed(0)}% acabam na rodada 2`);
+    const tag = `${map.id}, ${n} jogadores`;
+    assert.ok(sum / G >= 4 && sum / G <= 25, `${tag}: média de ${(sum / G).toFixed(1)} rodadas`);
+    assert.ok(first / G <= maxFirst, `${tag}: primeiro vence ${(100 * first / G).toFixed(0)}%`);
+    assert.ok(early / G <= 0.15, `${tag}: ${(100 * early / G).toFixed(0)}% acabam na rodada 2`);
   }
 });
 
-test('equilíbrio: objetivos de contagem escalam por número de jogadores e o texto mostra o número', () => {
-  assert.deepEqual([2, 3, 4, 5, 6].map((n) => missionCount(5, n)), [24, 21, 18, 18, 18]);
-  assert.deepEqual([2, 3, 4, 5, 6].map((n) => missionCount(6, n)), [20, 17, 14, 14, 14]);
-  assert.deepEqual([2, 3, 4].map((n) => missionTotal(3, n)), [20, 16, 14]);
-  assert.equal(missionTotal(1, 4), 0);
-  const seenText = new Set();
-  for (let n = 2; n <= 6; n++) {
-    for (let seed = 1; seed <= 80; seed++) {
-      for (const p of createGame({ players: players(n), seed }).players) {
-        const m = p.mission;
-        seenText.add(`${n}:${m.id}`);
-        if (m.id === 5) assert.equal(m.text, `Controlar ${missionCount(5, n)} territórios.`);
-        if (m.id === 6) assert.equal(m.text, `Controlar ${missionCount(6, n)} territórios com pelo menos 2 exércitos em cada.`);
-        if (m.id >= 1 && m.id <= 4) {
-          const total = missionTotal(m.id, n);
-          if (total) assert.ok(m.text.endsWith(`com pelo menos ${total} territórios no total.`), m.text);
-          else assert.ok(!/\d/.test(m.text), m.text);
-        }
-      }
-    }
+test('equilíbrio: objetivos de contagem escalam com o mapa e, com 2 jogadores, ficam maiores', () => {
+  for (const map of MAPS) {
+    const two = missionNumbers(map.id, 2);
+    const four = missionNumbers(map.id, 4);
+    assert.ok(two.count > four.count && two.count2 > four.count2 && two.total > 0);
+    assert.ok(two.count < map.data.TERRITORIES.length);
+    for (const n of [3, 5, 6]) assert.deepEqual(missionNumbers(map.id, n), four);
   }
-  for (let n = 2; n <= 6; n++) for (let id = 1; id <= 6; id++) assert.ok(seenText.has(`${n}:${id}`), `objetivo ${id} nunca sorteado com ${n}`);
+  assert.deepEqual([missionNumbers('americas', 4).count, missionNumbers('americas', 4).count2], [17, 12]);
 });
 
-test('equilíbrio: compensação de posição no posicionamento inicial', () => {
-  assert.equal(setupArmiesFor(2, 0), SETUP_ARMIES[2]);
-  assert.ok(setupArmiesFor(2, 1) > SETUP_ARMIES[2]);
-  for (let n = 2; n <= 6; n++) for (let i = 1; i < n; i++) assert.ok(setupArmiesFor(n, i) >= setupArmiesFor(n, i - 1));
-});
-
-test('rodada 1: só reforço (e movimento), sem ataques', () => {
-  let s = createGame({ players: players(2, false), seed: 4 });
-  while (s.turn.phase === 'setup') {
-    const pid = s.players[s.turn.idx].id;
-    s = applyAction(s, pid, { type: 'endTurn', force: true }).state;
+test('chance de conquista: atacante leva a pior com pilhas iguais pequenas e melhora com vantagem', () => {
+  assert.ok(conquerChance(4, 3) < 0.5);
+  for (let d = 1; d <= 12; d++) for (let a = 2; a < 25; a++) {
+    assert.ok(conquerChance(a + 1, d) >= conquerChance(a, d) - 1e-12);
+    assert.ok(conquerChance(a, d + 1) <= conquerChance(a, d) + 1e-12);
   }
-  assert.equal(s.turn.round, 1);
-  const terr = IDS.find((t) => s.owner[t] === 'p0');
-  s = applyAction(s, 'p0', { type: 'place', terr, n: s.turn.toPlace }).state;
-  assert.equal(s.turn.phase, 'move');
-  const from = IDS.find((t) => s.owner[t] === 'p0' && s.armies[t] >= 2 && TERRITORY_BY_ID[t].adj.some((n) => s.owner[n] !== 'p0'));
-  const to = TERRITORY_BY_ID[from].adj.find((n) => s.owner[n] !== 'p0');
-  assert.throws(() => applyAction(s, 'p0', { type: 'attack', from, to }), /primeira rodada/);
-  s = applyAction(s, 'p0', { type: 'endTurn' }).state;
-  assert.equal(s.turn.idx, 1);
 });
 
 // ---------- 4. Invariantes do estado (teste de propriedade) ----------
 
 function randomAction(s, r) {
+  const { terr } = getMap(s.mapId);
+  const IDS = Object.keys(terr);
   const p = s.players[s.turn.idx];
   const mine = IDS.filter((t) => s.owner[t] === p.id);
   const pick = (arr) => arr[Math.floor(r() * arr.length)];
@@ -281,7 +257,6 @@ function randomAction(s, r) {
   if (x < 0.05) return { type: pick(['place', 'trade', 'attack', 'occupy', 'endAttack', 'move', 'endTurn', 'nada']), terr: pick(IDS), from: pick(IDS), to: pick(IDS), n: Math.floor(r() * 8) - 2, cards: [0, 1, 2] };
   if (x < 0.08) return { type: 'endTurn', force: true };
   switch (s.turn.phase) {
-    case 'setup':
     case 'reinforce':
       if (p.cards.length >= 3 && r() < 0.5) return { type: 'trade', cards: [0, 1, 2] };
       return { type: 'place', terr: pick(mine), n: 1 + Math.floor(r() * s.turn.toPlace) };
@@ -292,16 +267,27 @@ function randomAction(s, r) {
     case 'attack': {
       if (r() < 0.1) return { type: 'endAttack' };
       const from = pick(mine);
-      return { type: 'attack', from, to: pick(TERRITORY_BY_ID[from].adj), dice: 1 + Math.floor(r() * 3), blitz: r() < 0.3 };
+      return { type: 'attack', from, to: pick(terr[from].adj), dice: 1 + Math.floor(r() * 3), blitz: r() < 0.3 };
     }
     default: {
       const from = pick(mine);
-      return { type: 'move', from, to: pick(mine), n: 1 + Math.floor(r() * 4) };
+      if (r() < 0.3) return { type: 'endTurn' };
+      return { type: 'move', from, to: pick(terr[from].adj), n: 1 + Math.floor(r() * 4) };
     }
   }
 }
 
+// Baralho + descarte + mãos = sempre as mesmas cartas (1 por território + 2 coringas).
+function checkCards(s, ctx) {
+  const all = [...s.deck, ...s.discard, ...s.players.flatMap((p) => p.cards)];
+  const terrs = getMap(s.mapId).data.TERRITORIES;
+  assert.equal(all.length, terrs.length + 2, `${ctx}: ${all.length} cartas`);
+  assert.equal(new Set(all.filter((c) => c.terr).map((c) => c.terr)).size, terrs.length, `${ctx}: carta repetida`);
+  assert.equal(all.filter((c) => c.sym === 'coringa').length, 2);
+}
+
 function checkInvariants(s, ctx) {
+  const IDS = Object.keys(getMap(s.mapId).terr);
   const ids = new Set(s.players.map((p) => p.id));
   for (const t of IDS) {
     assert.ok(ids.has(s.owner[t]), `${ctx}: ${t} sem dono`);
@@ -312,18 +298,23 @@ function checkInvariants(s, ctx) {
   for (const p of s.players) {
     const n = IDS.filter((t) => s.owner[t] === p.id).length;
     if (!p.alive) assert.equal(p.cards.length, 0, `${ctx}: eliminado com cartas`);
-    if (p.alive && s.turn.phase !== 'setup') assert.ok(n > 0, `${ctx}: vivo sem territórios`);
-    for (const c of p.cards) assert.ok(['sol', 'montanha', 'onda'].includes(c));
+    if (p.alive) assert.ok(n > 0, `${ctx}: vivo sem territórios`);
   }
   if (s.turn.phase !== 'over') assert.ok(s.players[s.turn.idx].alive, `${ctx}: vez de um eliminado`);
   assert.ok(s.log.length <= 40, `${ctx}: log com ${s.log.length}`);
-  assert.ok(Number.isInteger(s.turn.toPlace) && s.turn.toPlace >= 0);
+  const { free, regional, toPlace, arrived } = s.turn;
+  assert.ok(Number.isInteger(free) && free >= 0);
+  assert.equal(toPlace, free + Object.values(regional).reduce((a, b) => a + b, 0), `${ctx}: soma do reforço`);
+  assert.ok(Object.values(regional).every((v) => v > 0));
+  for (const [t, v] of Object.entries(arrived)) assert.ok(v >= 1 && v <= s.armies[t], `${ctx}: ${t} recebeu ${v}`);
+  if (s.turn.round === 1) assert.ok(['reinforce'].includes(s.turn.phase), `${ctx}: rodada 1 em ${s.turn.phase}`);
+  checkCards(s, ctx);
   if (s.turn.phase === 'occupy') {
     const { from, to, min, max } = s.turn.pending;
     assert.equal(s.owner[from], s.owner[to]);
     // o mínimo já foi movido na conquista
-    assert.ok(min >= 1 && min <= max && max === s.armies[from] + min - 1, `${ctx}: ocupação ${min}..${max}`);
-    assert.equal(s.armies[to], min);
+    assert.ok(min === 1 && max >= 2 && max <= 3 && max - 1 <= s.armies[from] - 1, `${ctx}: ocupação ${min}..${max}`);
+    assert.equal(s.armies[to], 1);
   } else {
     assert.equal(s.turn.pending, null);
   }
@@ -336,8 +327,8 @@ test('invariantes: partidas aleatórias mantêm o estado coerente depois de cada
   for (let g = 0; g < 120; g++) {
     const n = 2 + (g % 5);
     const mode = g % 3 === 0 ? 'dominacao' : 'objetivos';
-    let s = createGame({ players: players(n), mode, seed: 300 + g });
-    let earned = 0; let traded = 0;
+    let s = createGame({ players: players(n), mode, seed: 300 + g, mapId: MAPS[g % MAPS.length].id });
+    const IDS = Object.keys(s.owner);
     for (let k = 0; s.turn.phase !== 'over'; k++) {
       const pid = s.players[s.turn.idx].id;
       // eliminado nunca age
@@ -358,10 +349,6 @@ test('invariantes: partidas aleatórias mantêm o estado coerente depois de cada
       }
       s = res.state;
       actions++;
-      earned += res.events.filter((e) => e.type === 'card').length;
-      traded += res.events.filter((e) => e.type === 'trade').length;
-      const hand = s.players.reduce((sum, p) => sum + p.cards.length, 0);
-      assert.equal(hand, earned - 3 * traded, `partida ${g}: soma das cartas`);
       // Ataques só tiram exércitos pelos dados.
       if (a.type === 'attack') {
         const lost = res.events.filter((e) => e.type === 'roll').reduce((m, e) => m + e.lossA + e.lossD, 0);

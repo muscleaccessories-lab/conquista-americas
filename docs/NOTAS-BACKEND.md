@@ -1,14 +1,16 @@
 # Notas do back-end (engine.js e net.js)
 
+Regras da versão 2: `docs/SPEC-V2.md`. O que muda nos objetivos, nas fases e na rede está na seção "Versão 2", no fim.
+
 Decisões tomadas onde a SPEC era omissa ou ambígua:
 
 1. **Estado:** campos extras `seq` (número de ações aplicadas, usado em `log[].t`), `players[].colorId` (id da cor; `color` é o hex) e `players[].eliminatedBy`.
-2. **Reforço:** quando `toPlace` chega a 0, a fase passa sozinha para `attack`. Não existe ação "terminar reforço". Troque as cartas antes de colocar o último exército.
-3. **Troca obrigatória:** enquanto a mão tiver 5 cartas ou mais, `place` é recusado no reforço. Com 5 cartas e 3 símbolos sempre existe uma troca válida.
-4. **`endTurn` normal** só vale nas fases `attack` e `move`. **`{type:'endTurn', force:true}`** vale em qualquer fase: distribui os exércitos que faltam pelas fronteiras, ocupa com o mínimo e passa a vez. É o que `skipOffline()` usa e também a rede de segurança dos bots. Ação com a chave `force` vinda do convidado ou de `session.send` (anfitrião e modo local) é recusada com "Ação não permitida.". O engine só aceita ação que seja objeto simples e com `type` próprio da tabela de ações (`Object.hasOwn`).
-5. **Objetivos** só são checados depois do posicionamento inicial (fase `setup`). Com 2 jogadores, o objetivo 6 fica fora do sorteio, porque sairia cumprido logo após o posicionamento. O objetivo 7 sorteado contra si mesmo vira o 5, e por isso o 5 pode se repetir.
-6. **Vitória durante `occupy`:** a ocupação mínima é aplicada automaticamente para o estado final ficar coerente.
-7. **`redactFor`** também zera `rng` e `seed`, para os convidados não preverem os dados. Na fase `over` revela tudo.
+2. **Reforço:** quando `toPlace` chega a 0, a fase passa sozinha para `attack` (na rodada 1, a vez passa ao próximo). Não existe ação "terminar reforço". Troque as cartas antes de colocar o último exército.
+3. **Troca obrigatória:** enquanto a mão tiver 5 cartas ou mais, `place` é recusado no reforço. Com 5 cartas sempre existe uma troca válida.
+4. **`endTurn` normal** só vale nas fases `attack` e `move`. **`{type:'endTurn', force:true}`** vale em qualquer fase: faz a troca obrigatória, coloca os exércitos que faltam nas fronteiras (respeitando o bônus de região), ocupa com 1 e passa a vez. É o que o relógio e `skipOffline()` usam, e também a rede de segurança dos bots. Ação com a chave `force` vinda do convidado ou de `session.send` (anfitrião e modo local) é recusada com "Ação não permitida.". O engine só aceita ação que seja objeto simples e com `type` próprio da tabela de ações (`Object.hasOwn`).
+5. **Objetivos** só são checados da rodada 2 em diante e na ação do jogador da vez. "Eliminar" sorteado contra si mesmo vira o de N territórios, e por isso ele pode se repetir.
+6. **Conquista:** o território já recebe 1 exército na hora; `occupy` com `n` de 1 a 3 diz o total que entra. Quem atacou com 1 dado não passa pela fase `occupy`. Vitória na conquista fecha o jogo com esse 1.
+7. **`redactFor`** também zera `rng`, `seed`, `deck` e `discard`, para os convidados não preverem dados nem cartas. Na fase `over` revela as cartas e os objetivos de todos.
 8. **Rede:** mensagens extras `ping`/`pong` (batimento a cada 4 s; 15 s sem resposta = conexão caída), `kick` com `reason` (`removed`: removido pelo anfitrião; `replaced`: entrou por outra aba; `closed`: o anfitrião fechou a sala) e `bye` (convidado saiu da sala de espera: o anfitrião libera o lugar). Depois de um `kick` o convidado não tenta reconectar e a sessão emite o evento extra `kicked` ({ msg, reason }). O convidado gera o próprio token e o manda no `hello`; só um `hello` por conexão é aceito.
    - **Lugar guardado do convidado:** o token é gravado só depois do `welcome`; sair pelo menu com a partida em andamento mantém o token e a sala salva; o salvo é apagado no fim da partida, ao sair da sala de espera e quando removido. `clearLastRoom()` apaga o salvo.
    - **Limites do anfitrião** (`createHost({ limits })`): 20 mensagens/s por conexão (o excesso é ignorado; 3 segundos seguidos assim fecham a conexão), mensagem de até 8 KB, `hello` em até 10 s e no máximo 12 conexões simultâneas.
@@ -20,4 +22,17 @@ Decisões tomadas onde a SPEC era omissa ou ambígua:
 11. **`createLocal`** cria e já começa a partida (`start()` não faz nada). `me` é `null`, como manda a SPEC. O campo extra `session.viewer` diz de quem são os segredos (objetivo e cartas) visíveis em `session.state`: o jogador humano da vez ou, durante a vez de um bot, o último humano que jogou.
 12. **PeerJS** fica em `js/vendor/peerjs-1.5.4.min.js` (cópia idêntica ao `dist/peerjs.min.js` do pacote npm 1.5.4, conferido pelo hash do pacote). **Transporte trocável:** `createHost`/`joinRoom` aceitam `{ transport }` com a interface descrita em `net.js` (`listen`/`connect`). Os testes usam um transporte em memória.
 13. **Testes:** no Node 22, `node --test tests/` não expande diretórios. Por isso `tests/index.js` carrega todos os `tests/*.test.mjs`. `node --test` sem argumentos também funciona.
-14. **Ritmo:** com 2 jogadores no modo objetivos, as partidas de bots duram cerca de 3 rodadas (mapa pequeno, objetivo de 18 de 29 territórios). Vale a revisão de dados avaliar.
+
+## Versão 2
+
+1. **Estado e sala:** `state.v` é 2 e o prefixo da sala é `conquista-americas-v2-`. Salvo sem `v: 2`, com mapa desconhecido ou estragado é descartado sem erro. O convidado recusa estado de outra versão ou de mapa que não tem.
+2. **Ordem de jogar:** sorteada no `createGame` (`players` já vem na ordem sorteada); a cor segue a ordem de entrada na sala. Os territórios que sobram na divisão vão para quem joga por último, o que reduz a vantagem de quem começa.
+3. **Reforço regional:** `turn.free`, `turn.regional` e `turn.toPlace` (soma). `place` gasta primeiro o bônus da região do território.
+4. **Movimento:** `turn.arrived[terr]` conta quem chegou no turno. Podem sair `min(exércitos - 1, exércitos - arrived)`. Mover na fase `attack` encerra os ataques.
+5. **Desvio da SPEC-V2, só com 2 jogadores:** os números dos objetivos sobem (`SCALE_2P`: 83% do mapa, 69% com 2 exércitos, e mínimo de 69% nos de região). Sem isso, 29% das partidas de bots acabavam na rodada 2. De 3 a 6 jogadores valem os números da SPEC.
+6. **Bots:** a partir da rodada 12 atacam cada vez com menos exigência, para duas pilhas enormes não ficarem paradas frente a frente. As partidas sempre terminam.
+7. **Chance de conquista:** `conquerChance(a, d)` é exata (programação dinâmica memorizada), com o atacante usando sempre o máximo de dados.
+8. **Relógio:** fica no anfitrião. A mensagem de estado leva `left` (ms restantes) e cada aparelho calcula `state.turn.deadline` no próprio horário, para relógios diferentes não atrapalharem. No fim: evento `timeout` e `endTurn` forçado. Bots não têm prazo. Ao retomar uma partida salva, o turno recomeça com o tempo cheio. No mesmo aparelho com 2 ou mais pessoas, o tempo só anda depois de `session.beginTurn()` (confirmação da passagem).
+9. **Tamanho das mensagens:** `packState` mantém o estado abaixo de 14 KB. Um ataque contínuo manda as 6 últimas rolagens e um evento `rolls` com a soma das anteriores; se ainda não couber, o histórico encurta.
+10. **Eventos:** `place{who,terr,n}`, `trade{who,value,bonus}`, `roll`, `rolls`, `conquer{terr,from,by,prev}`, `region{region,by}`, `eliminate`, `occupy` e `move{who,from,to,n}`, `card`, `turn`, `timeout`, `win`.
+11. **Testes de tela:** `node tests/ui-e2e.cjs` (regras reais, rede e mapa falsos; `SO=paisagem` roda um fluxo só), `node tests/ui-real.cjs [mapa] [aparelho]` (tudo real, 4 mapas em iPhone, iPad e PC) e `node tests/map-demo.mjs` (gestos e toque em todos os mapas).

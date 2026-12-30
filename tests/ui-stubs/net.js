@@ -1,9 +1,8 @@
 // Rede FALSA para testar a UI sem PeerJS (segue a API de Session da SPEC).
 // Simula: anfitrião com convidado remoto automático, convidado com anfitrião automático e modo local.
-import * as stubEngine from './engine.js';
+// As regras são as do engine real; só a rede é de mentira.
+import * as E from '../../js/engine.js';
 
-let E = stubEngine;
-export function useEngine(engine) { E = engine; }
 const DELAY = () => (typeof window !== 'undefined' && window.__STUB_DELAY != null ? window.__STUB_DELAY : 450);
 
 function emitter() {
@@ -17,10 +16,12 @@ function emitter() {
 export const __debug = { current: null };
 
 // players: [{id,name,isBot,online}], autoIds: ids humanos remotos que jogam sozinhos
-function makeSession({ code, isHost, me, players, mode, autoIds = [], local = false }) {
+function makeSession({ code, isHost, me, players, mode, mapId = 'americas', turnLimit = 0, autoIds = [], local = false }) {
   const ev = emitter();
   let full = null;
   let timer = null;
+  let deadline = null;
+  let clockKey = null;
   const nextId = players.length + 1;
   const viewerOf = () => {
     if (!local) return me;
@@ -29,7 +30,7 @@ function makeSession({ code, isHost, me, players, mode, autoIds = [], local = fa
   };
   const session = {
     code, isHost, me: local ? null : me, viewer: null,
-    lobby: { players: players.map((p) => ({ online: true, ...p })), mode },
+    lobby: { players: players.map((p) => ({ online: true, ...p })), mode, mapId, turnLimit },
     state: null,
     status: 'online',
     on: ev.on,
@@ -40,6 +41,10 @@ function makeSession({ code, isHost, me, players, mode, autoIds = [], local = fa
       try { apply(pid, action); return true; } catch (e) { ev.emit('error', e.message); return false; }
     },
     setMode(m) { session.lobby = { ...session.lobby, mode: m }; ev.emit('lobby', session.lobby); },
+    setMap(m) { session.lobby = { ...session.lobby, mapId: m }; ev.emit('lobby', session.lobby); },
+    setTurnLimit(n) { session.lobby = { ...session.lobby, turnLimit: n }; ev.emit('lobby', session.lobby); },
+    setFast(v) { session.__fast = v; },
+    beginTurn() { session.__began = (session.__began || 0) + 1; },
     addBot() {
       const n = session.lobby.players.filter((p) => p.isBot).length + 1;
       session.lobby = { ...session.lobby, players: [...session.lobby.players, { id: `p${Math.max(nextId, ...session.lobby.players.map((p) => Number(p.id.slice(1)) + 1))}`, name: `Computador ${n}`, isBot: true, online: true }] };
@@ -51,7 +56,9 @@ function makeSession({ code, isHost, me, players, mode, autoIds = [], local = fa
     },
     start() {
       if (session.lobby.players.length < 2) { ev.emit('error', 'São precisos 2 jogadores.'); return false; }
-      full = E.createGame({ players: session.lobby.players.map(({ id, name, isBot }) => ({ id, name, isBot })), mode: session.lobby.mode, seed: 11 });
+      full = E.createGame({ players: session.lobby.players.map(({ id, name, isBot }) => ({ id, name, isBot })), mode: session.lobby.mode, mapId: session.lobby.mapId, seed: 11 });
+      full.players.sort((a, b) => a.id.localeCompare(b.id)); // ordem fixa: o roteiro do teste começa por p1
+      deadline = null;
       push([]);
       return true;
     },
@@ -70,6 +77,10 @@ function makeSession({ code, isHost, me, players, mode, autoIds = [], local = fa
     const v = viewerOf();
     session.viewer = v;
     session.state = E.redactFor(full, v);
+    const key = `${full.turn.idx}:${full.turn.round}`;
+    if (key !== clockKey) deadline = session.lobby.turnLimit ? Date.now() + session.lobby.turnLimit * 1000 : null;
+    clockKey = key;
+    session.state.turn.deadline = deadline;
     ev.emit('state', session.state, events);
     schedule();
   }
@@ -84,13 +95,14 @@ function makeSession({ code, isHost, me, players, mode, autoIds = [], local = fa
     const cur = full.players[full.turn.idx];
     if (cur.isBot || autoIds.includes(cur.id)) {
       timer = setTimeout(() => {
-        try { apply(cur.id, E.botAction(full, cur.id)); } catch (e) { console.error('[stub bot]', e); apply(cur.id, { type: full.turn.phase === 'attack' ? 'endAttack' : 'endTurn' }); }
+        apply(cur.id, E.botAction(full, cur.id));
       }, DELAY());
     }
   }
   // utilidades de teste
   session.__full = () => full;
-  session.__patch = (fn) => { fn(full); push([]); };
+  session.__patch = (fn) => { fn(full); full.seq += 1; push([]); };
+  session.__push = (events) => push(events);
   session.__emit = (...a) => ev.emit(...a);
   session.__setLobby = (l) => { session.lobby = l; ev.emit('lobby', l); };
   session.__start = () => session.start();
@@ -115,12 +127,12 @@ export async function joinRoom(code, { name }) {
   return makeSession({ code, isHost: false, me: 'p2', players: [{ id: 'p1', name: 'Bruno', isBot: false }, { id: 'p2', name, isBot: false }], mode: 'dominacao', autoIds: ['p1'] });
 }
 
-export function createLocal({ names, bots = 0, mode = 'objetivos' }) {
+export function createLocal({ names, bots = 0, mode = 'objetivos', mapId, turnLimit }) {
   const players = [
     ...names.map((n, i) => ({ id: `p${i + 1}`, name: n, isBot: false })),
     ...Array.from({ length: bots }, (_, i) => ({ id: `p${names.length + i + 1}`, name: `Computador ${i + 1}`, isBot: true })),
   ];
-  const s = makeSession({ code: null, isHost: true, me: null, players, mode, local: true });
+  const s = makeSession({ code: null, isHost: true, me: null, players, mode, mapId, turnLimit, local: true });
   s.start();
   return s;
 }

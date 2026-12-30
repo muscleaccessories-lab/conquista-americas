@@ -1,17 +1,22 @@
-// Conquista das Américas — cola entre telas (ui.js), mapa (map.js), regras (engine.js) e rede (net.js).
+// Conquista das Américas — cola entre telas (ui.js), mapa (map.js), efeitos (fx.js, sound.js),
+// regras (engine.js) e rede (net.js).
 // Front-end 2. Sem regras do jogo aqui: o engine valida tudo; a UI só sugere.
 //
 // Uso normal: index.html carrega este arquivo e ele importa os módulos reais.
 // Pré-visualização/testes: defina window.__CONQUISTA_PREVIEW__ = true antes de importar
-// e chame boot({ engine, net, createMap, geo, root }) com módulos falsos.
+// e chame boot({ engine, net, createMap, root }) com módulos falsos.
 
 import * as ui from './ui.js';
-import * as DATA from './map-data.js';
-
-const { TERRITORY_BY_ID, REGION_BY_ID, PLAYER_COLORS, TERRITORIES } = DATA;
+import { PLAYER_COLORS } from './constants.js';
+import { MAPS, getMap } from './maps/index.js';
+import { createFx, confetti, reducedMotion } from './fx.js';
+import { createSound } from './sound.js';
 
 const K_NAME = 'conquista.nome';
 const K_LAST = 'conquista.ultimaSala';
+const K_SOUND = 'conquista.som';
+const K_FAST = 'conquista.rapida';
+const K_MAP = 'conquista.mapa';
 const RESUME_MAX_AGE = 12 * 60 * 60 * 1000;
 
 const store = {
@@ -20,7 +25,6 @@ const store = {
 };
 
 const PHASE_LABEL = {
-  setup: 'Distribuição inicial',
   reinforce: 'Reforço',
   attack: 'Ataque',
   occupy: 'Ocupação',
@@ -29,7 +33,6 @@ const PHASE_LABEL = {
 };
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const withTimeout = (p, ms) => Promise.race([Promise.resolve(p).catch(() => {}), delay(ms)]);
 const errMsg = (e, fallback) => (e && e.message) || (typeof e === 'string' ? e : fallback);
 
 export function colorHex(c, idx = 0) {
@@ -43,7 +46,9 @@ export function parseRoomHash(hash) {
   return m ? m[1].toUpperCase() : null;
 }
 
-export function boot({ engine, net, createMap, geo, root = document.getElementById('app') }) {
+export function boot({ engine, net, createMap, root = document.getElementById('app') }) {
+  const sound = createSound({ enabled: store.get(K_SOUND) !== '0' });
+  let fast = store.get(K_FAST) === '1';
   let name = store.get(K_NAME) || '';
   let session = null;
   let kind = null; // 'online' | 'local'
@@ -52,6 +57,8 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   let lobbyView = null;
   let game = null;
   let map = null;
+  let fx = null;
+  let mapInfo = MAPS[0]; // entrada de js/maps/index.js da partida atual
   let status = null;
 
   // estado da interação no jogo
@@ -64,6 +71,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   let turnKey = null;
   let phaseKey = null;
   let autoCardsKey = null;
+  let queued = 0; // estados recebidos e ainda não exibidos
   let chain = Promise.resolve();
   let gen = 0; // muda a cada troca de sessão: estados de sessões antigas são ignorados
   let roomSaved = false; // K_LAST gravado para a partida atual
@@ -71,7 +79,15 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   let placeQ = [];
   let placeSeq = null;
   let placeKey = null;
+  let rollStale = false; // o jogador mudou a escolha depois da última rolagem
   let lastErr = { msg: null, at: 0 };
+
+  // O áudio do iPhone só é liberado dentro de um gesto.
+  for (const evt of ['pointerdown', 'touchend', 'click']) document.addEventListener(evt, () => sound.unlock(), { capture: true, passive: true });
+  // Tocar na tela pula a animação. No mapa vale já ao encostar; nos botões, só no clique,
+  // para o painel não ser refeito entre o encostar e o soltar.
+  document.addEventListener('pointerdown', (e) => { if (fx && e.target.closest && e.target.closest('.map')) fx.skip(); }, { capture: true });
+  document.addEventListener('click', () => { if (fx) fx.skip(); }, { capture: true });
 
   /* ---------------- navegação ---------------- */
 
@@ -118,6 +134,8 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     ui.renderHome(root, {
       name,
       resume: readResume(),
+      maps: MAPS,
+      onRules: openRules,
       onName: saveName,
       onCreate: createRoom,
       onJoin: (n) => { saveName(n); showJoin(''); },
@@ -155,8 +173,10 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       vsBots,
       name,
       colors: PLAYER_COLORS,
+      maps: MAPS,
+      mapId: getMap(store.get(K_MAP)).id,
       onBack: showHome,
-      onStart: (cfg) => startLocal(cfg),
+      onStart: (cfg) => { store.set(K_MAP, cfg.mapId); startLocal(cfg); },
     });
   }
 
@@ -216,6 +236,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
 
   function resetGameState() {
     resetPlayState();
+    queued = 0;
     chain = Promise.resolve();
   }
 
@@ -232,6 +253,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     roomSaved = false;
     status = k === 'online' ? (s.status || 'online') : null;
     resetGameState();
+    if (typeof s.setFast === 'function') s.setFast(fast);
     s.on('lobby', () => { if (session === s && screen === 'lobby') updateLobby(); });
     s.on('state', (st, events) => { if (session === s) onState(st, events || []); });
     s.on('error', (msg) => {
@@ -349,6 +371,10 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       code: s.code,
       link,
       canShare: typeof navigator.share === 'function',
+      maps: MAPS,
+      onRules: openRules,
+      onMap: (id) => act(() => s.setMap(id)),
+      onLimit: (n) => act(() => s.setTurnLimit(n)),
       onBack: () => openSheet(ui.confirmSheet({
         title: 'Sair da sala?',
         text: s.isHost ? 'A sala será fechada e os convidados voltarão ao início.' : 'Você pode voltar depois com o mesmo código.',
@@ -381,6 +407,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   function updateLobby() {
     if (!lobbyView || !session) return;
     const lobby = session.lobby || { players: [], mode: 'objetivos' };
+    safe(() => getMap(lobby.mapId).loadGeo().catch(() => {})); // adianta o desenho do mapa
     const statusText = status && status !== 'online'
       ? ({ conectando: 'Conectando…', reconectando: 'Conexão instável, reconectando…', offline: 'Sem conexão com a sala.' }[status] || '')
       : '';
@@ -410,7 +437,8 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     const i = st.players.findIndex((p) => p.id === id);
     return i < 0 ? '#9aa0a6' : colorHex(st.players[i].color, i);
   };
-  const terrName = (id) => TERRITORY_BY_ID[id]?.name || id;
+  const terrName = (id) => mapInfo.terr[id]?.name || id;
+  const regionName = (id) => mapInfo.region[id]?.name || id;
   const isOver = (st) => st.turn.phase === 'over' || st.winner != null;
   const humans = (st) => st.players.filter((p) => !p.isBot);
 
@@ -454,7 +482,11 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       return;
     }
     const g = gen;
-    chain = chain.then(() => (g === gen ? handleState(st, events, g) : null)).catch((e) => console.error('[main] estado', e));
+    queued += 1;
+    chain = chain
+      .then(() => (g === gen ? handleState(st, events, g) : null))
+      .catch((e) => console.error('[main] estado', e))
+      .then(() => { if (g === gen) queued -= 1; });
   }
 
   function syncPlaceQueue(st) {
@@ -466,11 +498,19 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     placeSeq = typeof st.seq === 'number' ? st.seq : null;
   }
 
-  // Exércitos ainda disponíveis contando o que já foi enviado e não voltou no estado.
-  function placeLeft(st) {
+  // Exércitos que ainda cabem no território, contando o que já foi enviado e não voltou no estado.
+  function placeLeft(st, terr) {
     const now = Date.now();
     placeQ = placeQ.filter((x) => now - x.at < 3000); // envio perdido não trava os toques
-    return (st.turn.toPlace ?? 0) - placeQ.reduce((a, x) => a + x.n, 0);
+    let { free } = st.turn;
+    const regional = { ...st.turn.regional };
+    for (const q of placeQ) {
+      const r = mapInfo.terr[q.terr].region;
+      const bonus = Math.min(q.n, regional[r] || 0);
+      if (bonus) regional[r] -= bonus;
+      free -= q.n - bonus;
+    }
+    return Math.max(0, free + (regional[mapInfo.terr[terr].region] || 0));
   }
 
   async function handleState(st, events, g = gen) {
@@ -482,42 +522,92 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     }
     // Nova partida nesta sala: sai da tela de fim e começa do zero.
     if (screen === 'over' && !over) resetPlayState();
+    if (screen !== 'game' && !(screen === 'over' && over)) {
+      const info = getMap(st.mapId);
+      let geo = null;
+      try { geo = await info.loadGeo(); } catch (e) { console.error('[main] desenho do mapa', e); }
+      if (!session || g !== gen) return;
+      mapInfo = info;
+      enterGame(geo);
+    }
     syncPlaceQueue(st);
-    if (screen !== 'game' && !(screen === 'over' && over)) enterGame();
+    const before = shown;
 
-    for (const ev of events) {
-      if (ev.type === 'roll') lastRoll = { a: ev.a, d: ev.d, lossA: ev.lossA, lossD: ev.lossD, from: ev.from, to: ev.to };
-      if (ev.type === 'trade' && ev.who === viewerId(st)) tradeBonus += ev.value || 0;
+    for (const ev of events) if (ev.type === 'trade' && ev.who === viewerId(st)) tradeBonus += ev.value || 0;
+    const rolls = events.filter((e) => e.type === 'roll' || e.type === 'rolls');
+    if (rolls.length) {
+      const last = rolls[rolls.length - 1];
+      lastRoll = {
+        a: last.a, d: last.d, from: last.from, to: last.to,
+        lossA: rolls.reduce((n, e) => n + e.lossA, 0),
+        lossD: rolls.reduce((n, e) => n + e.lossD, 0),
+        count: rolls.reduce((n, e) => n + (e.count || 1), 0),
+      };
+      rollStale = false;
     }
 
-    if (map && screen === 'game' && events.length) {
-      await withTimeout(safe(() => map.animate(events), null), 1500);
+    const backlog = queued - 1;
+    const colorOf = (id) => playerColor(st, id);
+    if (rolls.length && fx && before && screen === 'game') {
+      await game.openBoard(lastRoll, canAct(before) ? null : rollTitle());
+      await fx.battle(events, {
+        board: game.board,
+        colorOf,
+        attacker: curPlayer(before).id,
+        defender: before.owner[lastRoll.to],
+        backlog,
+      });
+      if (!session || g !== gen) return;
     }
-    if (!session || g !== gen) return;
 
-    announce(st, events);
     shown = st;
-    if (screen === 'game') renderGame(st);
+    pickNextSource(st, events);
+    if (screen === 'game') {
+      renderGame(st);
+      if (fx) {
+        fx.after(events, {
+          colorOf, me: viewerId(st), backlog,
+          regionTerrs: (r) => mapInfo.data.TERRITORIES.filter((t) => t.region === r).map((t) => t.id),
+        });
+      }
+    }
+    announce(st, events);
 
     if (over && screen === 'game') {
-      await delay(events.length ? 900 : 0);
+      await delay(events.length ? 1500 : 0);
       if (session && g === gen && shown === st) showOver(st);
     }
+  }
+
+  // Depois de conquistar, já deixa escolhida a melhor origem para seguir atacando.
+  let advance = null;
+  function pickNextSource(st, events) {
+    const won = events.find((e) => e.type === 'conquer');
+    if (won && canAct(st)) advance = [won.terr, won.from];
+    if (!advance || !canAct(st) || st.turn.phase !== 'attack') return;
+    const next = advance.filter((t) => t && safe(() => engine.attackTargets(st, t), []).length)
+      .sort((x, y) => st.armies[y] - st.armies[x])[0];
+    advance = null;
+    syncSelection(st);
+    sel.from = next || null;
+    sel.to = null;
   }
 
   function announce(st, events) {
     const me = viewerId(st);
     const nm = (id) => (id === me ? 'Você' : playerById(st, id)?.name || 'Alguém');
     for (const ev of events) {
-      if (ev.type === 'conquer' && ev.by !== me) ui.toast(`${nm(ev.by)} conquistou ${terrName(ev.terr)}`);
+      if (ev.type === 'conquer' && ev.by !== me && queued < 3) ui.toast(`${nm(ev.by)} conquistou ${terrName(ev.terr)}`, 'info', 1800);
+      else if (ev.type === 'region' && game) game.showBanner(`${nm(ev.by)} fechou ${regionName(ev.region)}`, playerColor(st, ev.by));
       else if (ev.type === 'eliminate') ui.toast(ev.who === me ? `${nm(ev.by)} eliminou você` : `${nm(ev.by)} eliminou ${playerById(st, ev.who)?.name || 'um jogador'}`, 'event', 3400);
       else if (ev.type === 'card' && ev.who === me) ui.toast('Você ganhou uma carta');
       else if (ev.type === 'trade' && ev.who !== me) ui.toast(`${nm(ev.who)} trocou cartas por ${ev.value} exércitos`);
-      else if (ev.type === 'turn' && kind === 'online' && ev.who === me) ui.toast('Sua vez', 'event');
+      else if (ev.type === 'timeout') ui.toast(ev.who === me ? 'Seu tempo acabou: a vez passou' : `O tempo de ${nm(ev.who)} acabou`, 'event', 3000);
+      else if (ev.type === 'turn' && game && ev.who === me && !isOver(st) && !(kind === 'local' && humans(st).length > 1)) game.showBanner('Sua vez', playerColor(st, me));
     }
   }
 
-  function enterGame() {
+  function enterGame(geo) {
     screen = 'game';
     ui.closeSheet();
     destroyGame();
@@ -528,7 +618,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       onLog: openLog,
       onMenu: openMenu,
       onPlaceBulk: placeBulk,
-      onDice: (n) => { dice = n; },
+      onDice: (n) => { dice = n; rollStale = true; if (shown) renderGame(shown); },
       onAttack: (n) => doAttack(n, false),
       onBlitz: (n) => doAttack(n, true),
       onEndAttack: () => { clearSel(); send({ type: 'endAttack' }); },
@@ -536,7 +626,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       onMove: (n) => {
         if (!sel.from || !sel.to) return;
         const a = { type: 'move', from: sel.from, to: sel.to, n };
-        clearSel();
+        sel.to = null; // a origem continua escolhida enquanto ainda houver quem possa sair
         send(a);
       },
       onEndTurn: () => { clearSel(); send({ type: 'endTurn' }); },
@@ -545,8 +635,9 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     game.setStatus(kind === 'online' ? status : null);
     destroyMap();
     try {
-      map = createMap(game.mapEl, { geo, data: DATA });
+      map = createMap(game.mapEl, { geo, data: mapInfo.data, name: mapInfo.name });
       map.onTap(onTap);
+      fx = createFx({ map, host: game.mapEl, sound, speed: () => (fast ? 0.5 : 1) });
     } catch (e) {
       console.error('[main] mapa', e);
       ui.toast('O mapa não carregou. Recarregue a página.', 'error', 5000);
@@ -554,6 +645,8 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   }
 
   function destroyMap() {
+    if (fx) fx.destroy();
+    fx = null;
     if (map && typeof map.destroy === 'function') safe(() => map.destroy());
     map = null;
   }
@@ -571,6 +664,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       lastRoll = null;
       tradeBonus = 0;
       dice = 3;
+      if (game) game.newTurn();
     }
     const pk = `${tk}:${st.turn.phase}`;
     if (pk !== phaseKey) {
@@ -581,6 +675,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     const me = viewerId(st);
     const ph = st.turn.phase;
     if (sel.from && (st.owner[sel.from] !== me || (st.armies[sel.from] ?? 0) < 2)) clearSel();
+    if (sel.from && ph === 'move' && !sel.to && !safe(() => engine.movableFrom(st, sel.from), 0)) clearSel();
     if (sel.to) {
       if (ph === 'attack' && st.owner[sel.to] === me) sel.to = null;
       if (ph === 'move' && st.owner[sel.to] !== me) sel.to = null;
@@ -588,9 +683,14 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     if (sel.last && st.owner[sel.last] !== me) sel.last = null;
   }
 
+  const onlyRegional = (st) => st.turn.phase === 'reinforce' && !st.turn.free && st.turn.toPlace > 0;
+
   function mapTargets(st) {
     const ph = st.turn.phase;
-    if (!canAct(st) || !sel.from) return [];
+    if (!canAct(st)) return [];
+    // Só sobrou bônus de região: destaca apenas onde ele pode entrar.
+    if (ph === 'reinforce') return onlyRegional(st) ? safe(() => engine.placeTargets(st), []) : [];
+    if (!sel.from) return [];
     if (sel.to) return [sel.to];
     if (ph === 'attack') return safe(() => engine.attackTargets(st, sel.from), []);
     if (ph === 'move') return safe(() => engine.moveTargets(st, sel.from), []);
@@ -613,11 +713,13 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
         game.showHandoff({
           name: cur.name,
           color: playerColor(st, cur.id),
-          sub: st.turn.phase === 'setup' ? 'Distribuição inicial dos exércitos. Os outros não devem olhar a tela.' : `Rodada ${st.turn.round}. Os outros não devem olhar a tela.`,
+          sub: `Rodada ${st.turn.round}. Os outros não devem olhar a tela.`,
           onConfirm: () => {
             confirmedFor = cur.id;
             game.handoffFor = null;
             game.hideHandoff();
+            sound.play('turn');
+            if (session.beginTurn) session.beginTurn(); // o relógio só anda a partir daqui
             if (shown) renderGame(shown);
           },
         });
@@ -628,8 +730,12 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     }
 
     const turnName = kind === 'online' && cur.id === me ? 'Sua vez' : cur.name;
-    const meta = st.turn.phase === 'setup' ? PHASE_LABEL.setup : `${PHASE_LABEL[st.turn.phase] || ''} · Rodada ${st.turn.round}`;
-    game.setTop({ name: turnName, color: playerColor(st, cur.id), meta });
+    game.setTop({ name: turnName, color: playerColor(st, cur.id), meta: `${PHASE_LABEL[st.turn.phase] || ''} · Rodada ${st.turn.round}` });
+    game.setClock(isOver(st) ? null : st.turn.deadline || null);
+    game.setScore(st.players.map((p, i) => {
+      const own = mapInfo.data.TERRITORIES.filter((t) => st.owner[t.id] === p.id);
+      return { name: p.name, color: colorHex(p.color, i), alive: p.alive !== false, current: p.id === cur.id, terr: own.length, armies: own.reduce((n, t) => n + st.armies[t.id], 0), cards: p.cards.length };
+    }));
 
     const hand = me ? handOf(st, me) : [];
     const meP = me ? playerById(st, me) : null;
@@ -640,8 +746,9 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     });
 
     if (map) {
-      const selected = mine ? (sel.from || (['setup', 'reinforce'].includes(st.turn.phase) ? sel.last : null)) : null;
-      safe(() => map.render(st, { selected, targets: mapTargets(st), myId: me }));
+      const selected = mine ? (sel.from || (st.turn.phase === 'reinforce' && !onlyRegional(st) ? sel.last : null)) : null;
+      const targets = mapTargets(st);
+      safe(() => map.render(st, { selected, targets, myId: me, dim: targets.length > 0 }));
     }
 
     game.setPanel(panelModel(st));
@@ -656,12 +763,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     }
   }
 
-  function rollModel(st, withTitle) {
-    if (!lastRoll) return null;
-    const r = { a: lastRoll.a, d: lastRoll.d, lossA: lastRoll.lossA, lossD: lastRoll.lossD };
-    if (withTitle && lastRoll.from) r.title = `${terrName(lastRoll.from)} contra ${terrName(lastRoll.to)}.`;
-    return r;
-  }
+  const rollTitle = () => (lastRoll ? `${terrName(lastRoll.from)} contra ${terrName(lastRoll.to)}` : null);
 
   function panelModel(st) {
     const cur = curPlayer(st);
@@ -673,77 +775,67 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
         name: cur.name,
         color: playerColor(st, cur.id),
         isBot: !!cur.isBot,
-        thinking: !!cur.isBot,
-        sub: ph === 'setup' ? PHASE_LABEL.setup : `${PHASE_LABEL[ph] || ''} · Rodada ${st.turn.round}`,
-        roll: rollModel(st, true),
+        sub: `${PHASE_LABEL[ph] || ''} · Rodada ${st.turn.round}`,
+        rollTitle: rollTitle(),
+        board: lastRoll ? { roll: lastRoll } : null,
         compact: true,
+        watching: st.turn.round > 1,
       };
     }
 
-    if (ph === 'setup' || ph === 'reinforce') {
+    if (ph === 'reinforce') {
       const hand = handOf(st, me);
-      const mustTrade = ph === 'reinforce' && hand.length >= 5;
-      let detail = null;
-      if (ph === 'reinforce') {
-        const r = safe(() => engine.reinforcementsFor(st, me), null);
-        if (r) {
-          detail = [{ n: r.base, label: 'pelos territórios' }];
-          for (const g of r.regions || []) detail.push({ n: g.bonus, label: REGION_BY_ID[g.id]?.name || g.id });
-          if (tradeBonus) detail.push({ n: tradeBonus, label: 'da troca de cartas' });
-        }
-      } else {
-        detail = null;
-      }
+      const last = sel.last && st.owner[sel.last] === me ? { ...terrView(st, sel.last), room: placeLeft(st, sel.last) } : null;
       return {
         kind: 'place',
         toPlace: st.turn.toPlace,
-        detail,
-        mustTrade,
+        free: st.turn.free,
+        regional: Object.entries(st.turn.regional).map(([id, n]) => ({ name: regionName(id), n })),
+        tradeBonus,
+        firstRound: st.turn.round === 1,
+        mustTrade: hand.length >= 5,
+        canTrade: safe(() => engine.tradeSets(hand), []).length > 0,
         cardsCount: hand.length,
-        showCards: ph === 'reinforce',
-        last: sel.last && st.owner[sel.last] === me ? terrView(st, sel.last) : null,
+        last,
       };
     }
 
     if (ph === 'attack') {
-      const m = { kind: 'attack', from: null, to: null, roll: rollModel(st, false) };
-      if (sel.from) {
-        m.from = terrView(st, sel.from);
-        const targets = safe(() => engine.attackTargets(st, sel.from), []);
-        m.targetsCount = targets.length;
-        if (sel.to) {
-          m.to = terrView(st, sel.to);
-          m.maxDice = Math.max(1, Math.min(3, m.from.armies - 1));
-          m.dice = Math.min(dice, m.maxDice);
-        }
-      } else {
-        m.noSources = !TERRITORIES.some((t) => st.owner[t.id] === me && (st.armies[t.id] ?? 0) >= 2
-          && safe(() => engine.attackTargets(st, t.id), []).length > 0);
+      const m = { kind: 'attack', from: null, to: null, board: null };
+      if (!sel.from) {
+        m.noSources = !mapInfo.data.TERRITORIES.some((t) => st.owner[t.id] === me && safe(() => engine.attackTargets(st, t.id), []).length > 0);
+        // O ataque acabou com a origem sem força: o resultado continua à vista até a próxima escolha.
+        if (lastRoll && !rollStale) m.board = { roll: lastRoll };
+        return m;
+      }
+      m.from = terrView(st, sel.from);
+      m.targetsCount = safe(() => engine.attackTargets(st, sel.from), []).length;
+      if (sel.to) {
+        m.to = terrView(st, sel.to);
+        m.maxDice = Math.max(1, Math.min(3, m.from.armies - 1));
+        m.dice = Math.min(dice, m.maxDice);
+        m.chance = safe(() => engine.conquerChance(m.from.armies, m.to.armies), 0);
+        const fresh = lastRoll && !rollStale && lastRoll.from === sel.from && lastRoll.to === sel.to;
+        m.board = fresh ? { roll: lastRoll } : { a: m.dice, d: Math.min(3, m.to.armies) };
       }
       return m;
     }
 
     if (ph === 'occupy') {
-      const p = st.turn.pending || {};
-      return {
-        kind: 'occupy',
-        from: terrView(st, p.from),
-        to: terrView(st, p.to),
-        min: Math.min(p.min ?? 1, p.max ?? 1),
-        max: p.max ?? 1,
-      };
+      const p = st.turn.pending;
+      return { kind: 'occupy', from: terrView(st, p.from), to: terrView(st, p.to), min: p.min, max: p.max, board: lastRoll ? { roll: lastRoll } : null };
     }
 
     if (ph === 'move') {
-      const m = { kind: 'move', from: null, to: null, firstRound: st.turn.round === 1 };
-      if (sel.from) {
-        m.from = terrView(st, sel.from);
-        m.targetsCount = safe(() => engine.moveTargets(st, sel.from), []).length;
-        if (sel.to) {
-          m.to = terrView(st, sel.to);
-          m.max = Math.max(1, m.from.armies - 1);
-        }
+      const m = { kind: 'move', from: null, to: null };
+      if (!sel.from) {
+        m.anySource = mapInfo.data.TERRITORIES.some((t) => st.owner[t.id] === me && safe(() => engine.moveTargets(st, t.id), []).length > 0);
+        return m;
       }
+      m.from = terrView(st, sel.from);
+      m.targetsCount = safe(() => engine.moveTargets(st, sel.from), []).length;
+      m.max = safe(() => engine.movableFrom(st, sel.from), 0);
+      if (sel.to) m.to = terrView(st, sel.to);
       return m;
     }
     return { kind: 'wait', name: cur.name, color: playerColor(st, cur.id), sub: '', compact: true };
@@ -769,12 +861,17 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     const mine = st.owner[terr] === me;
     const armies = st.armies[terr] ?? 0;
 
-    if (ph === 'setup' || ph === 'reinforce') {
+    if (ph === 'reinforce') {
       if (!mine) { ui.toast('Toque num território seu.', 'info', 1600); return; }
-      if (ph === 'reinforce' && handOf(st, me).length >= 5) { openCards(); return; }
-      if (placeLeft(st) < 1) return; // toques rápidos: não envia além do que resta
+      if (handOf(st, me).length >= 5) { openCards(); return; }
+      if (placeLeft(st, terr) < 1) {
+        // Toques rápidos: não envia além do que resta. Só avisa se o que resta é de outra região.
+        const locked = Object.keys(st.turn.regional).filter((r) => r !== mapInfo.terr[terr].region);
+        if (!placeQ.length && locked.length) ui.toast(`O que falta só pode entrar em ${locked.map(regionName).join(' ou ')}.`, 'info', 2200);
+        return;
+      }
       sel.last = terr;
-      placeQ.push({ n: 1, at: Date.now() });
+      placeQ.push({ terr, n: 1, at: Date.now() });
       send({ type: 'place', terr, n: 1 });
       renderGame(st);
       return;
@@ -783,12 +880,15 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     if (ph === 'attack') {
       if (mine) {
         if (sel.from === terr) clearSel();
-        else if (armies >= 2) { sel.from = terr; sel.to = null; }
+        else if (armies >= 2) { sel.from = terr; sel.to = null; rollStale = true; zoomTo(terr, safe(() => engine.attackTargets(st, terr), [])); }
         else ui.toast('Para atacar, a origem precisa de 2 ou mais exércitos.', 'info', 1800);
       } else if (sel.from) {
         const targets = safe(() => engine.attackTargets(st, sel.from), []);
-        if (targets.includes(terr)) sel.to = terr;
-        else ui.toast(`${terrName(terr)} não faz fronteira com ${terrName(sel.from)}.`, 'info', 1800);
+        if (targets.includes(terr)) {
+          if (sel.to !== terr) rollStale = true;
+          sel.to = terr;
+          keepInView([sel.from, terr]);
+        } else ui.toast(`${terrName(terr)} não faz fronteira com ${terrName(sel.from)}.`, 'info', 1800);
       } else {
         ui.toast('Primeiro toque num território seu.', 'info', 1600);
       }
@@ -801,11 +901,12 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
         sel.to = terr;
       } else if (mine && sel.from === terr) {
         clearSel();
-      } else if (mine && armies >= 2) {
+      } else if (mine && safe(() => engine.movableFrom(st, terr), 0) > 0) {
         sel.from = terr;
         sel.to = null;
+        zoomTo(terr, safe(() => engine.moveTargets(st, terr), []));
       } else if (mine) {
-        ui.toast('Para mover, a origem precisa de 2 ou mais exércitos.', 'info', 1800);
+        ui.toast(armies >= 2 ? 'Esses exércitos já andaram neste turno.' : 'Para mover, a origem precisa de 2 ou mais exércitos.', 'info', 1800);
       } else {
         ui.toast('Só dá para mover entre territórios seus.', 'info', 1600);
       }
@@ -813,13 +914,23 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     }
   }
 
+  // Mapa apertado na tela (Mundo no iPhone): ao escolher a origem, aproxima dela e dos vizinhos.
+  function zoomTo(terr, targets) {
+    if (map && map.crowded && targets.length) map.fit([terr, ...targets]);
+  }
+
+  // O painel cresce ao escolher o alvo: se ele cobriu a batalha, traz os dois de volta à vista.
+  function keepInView(ids) {
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (map && map.reveal) safe(() => map.reveal(ids)); }));
+  }
+
   function placeBulk(which) {
     const st = shown;
     if (!st || !canAct(st) || !sel.last) return;
-    const left = placeLeft(st);
+    const left = placeLeft(st, sel.last);
     const n = which === 'all' ? left : Math.min(5, left);
     if (n > 0) {
-      placeQ.push({ n, at: Date.now() });
+      placeQ.push({ terr: sel.last, n, at: Date.now() });
       send({ type: 'place', terr: sel.last, n });
     }
   }
@@ -827,7 +938,9 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   function doAttack(n, blitz) {
     if (!sel.from || !sel.to) return;
     dice = n;
-    send({ type: 'attack', from: sel.from, to: sel.to, dice: n, blitz: !!blitz });
+    // Um toque num botão pode ter acabado de pular a animação: respeita os exércitos de agora.
+    const max = Math.max(1, Math.min(3, (shown.armies[sel.from] ?? 2) - 1));
+    send({ type: 'attack', from: sel.from, to: sel.to, dice: Math.min(n, max), blitz: !!blitz });
   }
 
   /* ---------------- folhas: cartas, objetivo, histórico, menu ---------------- */
@@ -852,17 +965,21 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     const mine = canAct(st);
     const canTrade = mine && st.turn.phase === 'reinforce';
     openSheet(ui.cardsSheet({
-      cards,
+      cards: cards.map((c) => ({ sym: c?.sym || null, name: c?.terr ? terrName(c.terr) : null, mine: !!c?.terr && st.owner[c.terr] === me })),
       value: safe(() => engine.tradeValue(st), 4),
       canTrade,
       mustTrade: canTrade && cards.length >= 5,
-      reason: mine ? 'Trocas só na fase de reforço, antes de colocar exércitos.' : 'Trocas só no seu turno, na fase de reforço.',
+      reason: mine ? 'Trocas só no começo do turno, antes de acabar de colocar exércitos.' : 'Trocas só no começo do seu turno.',
+      suggestion: canTrade ? safe(() => engine.bestTradeSet(st, me), null) : null,
+      isValid: (idx) => engine.isTradeSet(idx.map((i) => cards[i])),
       onTrade: (idx) => {
         ui.closeSheet();
         send({ type: 'trade', cards: idx });
       },
     }));
   }
+
+  function openRules() { openSheet(ui.rulesSheet()); }
 
   function openMission() {
     const st = shown;
@@ -896,13 +1013,14 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
         const offline = lp && lp.online === false;
         items.push({
           icon: 'skip', label: `Passar a vez de ${cur.name}`, id: 'menu-skip',
-          desc: offline ? 'Disponível quando o jogador está fora há mais de 1 minuto' : `${cur.name} está conectado`,
+          desc: offline ? 'Disponível quando o jogador está fora há mais de 1 minuto' : `${cur.name} continua na sala`,
           onClick: () => { ui.closeSheet(); act(() => session.skipOffline()); },
         });
       }
     }
     if (map && typeof map.resetView === 'function') {
-      items.push({ icon: 'signal', label: 'Ver o mapa inteiro', id: 'menu-reset', onClick: () => { ui.closeSheet(); safe(() => map.resetView()); } });
+      items.push({ icon: 'book', label: 'Como jogar', id: 'menu-rules', onClick: openRules });
+      items.push({ icon: 'expand', label: 'Ver o mapa inteiro', id: 'menu-reset', onClick: () => { ui.closeSheet(); safe(() => map.resetView()); } });
     }
     items.push({
       icon: 'exit', label: 'Sair da partida', danger: true, id: 'menu-leave',
@@ -913,7 +1031,13 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
         confirm: 'Sair', danger: true, onConfirm: leave,
       })),
     });
-    openSheet(ui.menuSheet({ items }));
+    openSheet(ui.menuSheet({
+      items,
+      sound: sound.enabled,
+      fast,
+      onSound: (v) => { sound.enabled = v; store.set(K_SOUND, v ? '1' : '0'); sound.play('place'); },
+      onFast: (v) => { fast = v; store.set(K_FAST, v ? '1' : '0'); if (session.setFast) session.setFast(v); },
+    }));
   }
 
   /* ---------------- fim de jogo ---------------- */
@@ -930,14 +1054,14 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     const alive = st.players.filter((p) => p.alive !== false);
     let missionText = winner.mission?.text;
     if (!missionText) {
-      if (st.mode === 'dominacao') missionText = 'Conquistou todos os 29 territórios das Américas.';
+      if (st.mode === 'dominacao') missionText = `Conquistou todos os territórios do mapa ${mapInfo.name}.`;
       else if (alive.length === 1) missionText = 'Eliminou todos os adversários.';
       else missionText = 'Cumpriu o objetivo secreto.';
     } else if (st.mode === 'dominacao') {
-      missionText = 'Conquistou todos os 29 territórios das Américas.';
+      missionText = `Conquistou todos os territórios do mapa ${mapInfo.name}.`;
     }
     const counts = {};
-    for (const t of TERRITORIES) counts[st.owner[t.id]] = (counts[st.owner[t.id]] || 0) + 1;
+    for (const t of mapInfo.data.TERRITORIES) counts[st.owner[t.id]] = (counts[st.owner[t.id]] || 0) + 1;
     const standings = st.players
       .map((p, i) => ({ name: p.name, color: colorHex(p.color, i), count: counts[p.id] || 0, alive: p.alive !== false && (counts[p.id] || 0) > 0 }))
       .sort((a, b) => b.count - a.count);
@@ -955,11 +1079,13 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       mode: st.mode,
       round: st.turn.round,
       standings,
+      total: mapInfo.data.TERRITORIES.length,
       onAgain,
       againLabel: kind === 'online' ? 'Nova partida nesta sala' : 'Jogar de novo',
       againNote,
       onHome: leave,
     });
+    if (!reducedMotion()) confetti(root.querySelector('.screen-over'), [colorHex(winner.color, wi), '#0c6b73', '#e0a21b', '#15181d']);
   }
 
   start();
@@ -979,13 +1105,12 @@ if (typeof window !== 'undefined' && !window.__CONQUISTA_PREVIEW__) {
   (async () => {
     const root = document.getElementById('app');
     try {
-      const [engine, net, mapMod, geo] = await Promise.all([
+      const [engine, net, mapMod] = await Promise.all([
         import('./engine.js'),
         import('./net.js'),
         import('./map.js'),
-        import('./map-geo.js'),
       ]);
-      window.__conquista = boot({ engine, net, createMap: mapMod.createMap, geo, root });
+      window.__conquista = boot({ engine, net, createMap: mapMod.createMap, root });
     } catch (e) {
       console.error('[main] falha ao carregar módulos', e);
       ui.renderMessage(root, {

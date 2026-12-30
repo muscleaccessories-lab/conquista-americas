@@ -1,27 +1,13 @@
-// Teste de ponta a ponta da UI com módulos falsos (tests/ui-stubs) e, com REAL=1, com os reais.
+// Teste de ponta a ponta da UI: regras reais, com rede e mapa falsos (tests/ui-stubs).
 // Uso: node tests/ui-e2e.cjs        (screenshots em tests/ui-shots/)
+//      SO=paisagem,convidado node tests/ui-e2e.cjs   roda só os fluxos com esses nomes
 const { chromium, devices } = require('playwright');
-const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { serve } = require('./serve.cjs');
 
-const ROOT = path.resolve(__dirname, '..');
 const SHOTS = path.join(__dirname, 'ui-shots');
 fs.mkdirSync(SHOTS, { recursive: true });
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json' };
-
-function serve() {
-  return new Promise((resolve) => {
-    const srv = http.createServer((req, res) => {
-      const u = decodeURIComponent(new URL(req.url, 'http://x').pathname);
-      const f = path.join(ROOT, u === '/' ? 'index.html' : u);
-      if (!f.startsWith(ROOT) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { res.writeHead(404); res.end('404'); return; }
-      res.writeHead(200, { 'content-type': TYPES[path.extname(f)] || 'application/octet-stream', 'cache-control': 'no-store' });
-      fs.createReadStream(f).pipe(res);
-    });
-    srv.listen(0, '127.0.0.1', () => resolve(srv));
-  });
-}
 
 const errors = [];
 let lastPage = null;
@@ -109,49 +95,50 @@ async function hostFlow(browser, base, dev, tag) {
   await page.waitForSelector('.lobby-players li:nth-child(2)');
   await shot(page, `${tag}-02-sala-anfitriao`);
   await page.click('#btn-add-bot');
-  await page.click('.segmented .seg:nth-child(2)');
+  await page.click('.segmented .seg:has-text("Domina")');
   check((await sess(page, () => window.__app.session.lobby.mode)) === 'dominacao', 'host troca modo');
-  await page.click('.segmented .seg:nth-child(1)');
+  await page.click('.segmented .seg:has-text("Objetivos")');
   check((await page.locator('.lobby-players li').count()) === 3, 'bot adicionado');
   await shot(page, `${tag}-03-sala-com-bot`);
   check(await page.evaluate(() => localStorage.getItem('conquista.nome')) === 'Marina', 'nome lembrado no localStorage');
 
+  // mapa e tempo por turno, escolhidos pelo anfitrião
+  check(await page.locator('#map-picker [role="radio"]').count() === 4, 'quatro mapas na sala');
+  await page.click('#map-picker [data-map="brasil"]');
+  await waitFor(page, () => window.__app.session.lobby.mapId === 'brasil');
+  check(await page.locator('#map-picker [data-map="brasil"][aria-checked="true"]').count() === 1, 'mapa escolhido marcado');
+  await page.click('#map-picker [data-map="americas"]');
+  await page.click('.segmented .seg:has-text("90 s")');
+  check((await sess(page, () => window.__app.session.lobby.turnLimit)) === 90, 'anfitrião escolhe o tempo por turno');
+  await page.click('#btn-rules');
+  await page.waitForSelector('.sheet-rules');
+  await shot(page, `${tag}-03b-regras`);
+  await page.keyboard.press('Escape');
+
   await page.click('#btn-start');
   await page.waitForSelector('.screen-game');
-  await myTurn(page, 'setup');
-  await shot(page, `${tag}-04-distribuicao`);
+  await myTurn(page, 'reinforce');
+  check(await page.locator('#clock:visible').count() === 1 && /^1:[23]\d$/.test((await page.textContent('#clock')).trim()), 'relógio do turno à vista');
+  check(await page.locator('#score li').count() === 3, 'placar com os três jogadores');
+  await shot(page, `${tag}-04-rodada-1`);
   let s = await st(page);
   const mine = Object.keys(s.owner).filter((t) => s.owner[t] === 'p1');
+  check(s.turn.round === 1 && s.turn.toPlace === Math.floor(mine.length / 2), 'rodada 1 já é de reforço (metade dos territórios)');
   const before = s.turn.toPlace;
   await tapTerr(page, mine[0]);
   await waitFor(page, (n) => window.__app.state.turn.toPlace === n - 1, before);
   check(true, 'toque soma +1');
   await page.waitForSelector('#last-terr');
-  await shot(page, `${tag}-05-distribuicao-ultimo`);
-  await page.click('#btn-plus5');
-  await waitFor(page, (n) => window.__app.state.turn.toPlace === n - 6 || window.__app.state.turn.phase !== 'setup', before);
+  await shot(page, `${tag}-05-ultimo-territorio`);
   await page.click('#btn-all');
-
-  // espera o reforço da rodada 1
-  await myTurn(page, 'reinforce');
-  await page.waitForSelector('#reinf-detail');
-  await shot(page, `${tag}-06-reforco`);
-  s = await st(page);
-  const m2 = Object.keys(s.owner).filter((t) => s.owner[t] === 'p1');
-  await tapTerr(page, m2[0]);
-  await page.waitForSelector('#btn-all');
-  await page.click('#btn-all');
-  // rodada 1 não tem ataque: o reforço leva direto ao movimento
-  await myTurn(page, 'move');
-  check((await st(page)).turn.round === 1, 'rodada 1: reforço vai direto ao movimento');
-  check(await page.locator('#btn-attack, #btn-end-attack').count() === 0, 'rodada 1 sem botões de ataque');
-  await page.click('#btn-end-turn');
+  // rodada 1: sem ataque nem movimento, a vez passa sozinha
   await waitFor(page, () => window.__app.state.players[window.__app.state.turn.idx].id !== 'p1');
+  check(await page.locator('#btn-attack, #btn-end-attack, #btn-end-turn').count() === 0, 'rodada 1: a vez passa sem ataque nem movimento');
   // toque no mar fora da vez: nenhum aviso "null · 0 exércitos"
   await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
   await page.evaluate(() => document.querySelector('.stub-map').dispatchEvent(new MouseEvent('click', { bubbles: true })));
   await page.waitForTimeout(150);
-  check(await page.locator('.toast').count() === 0, 'toque no mar não gera aviso');
+  check(await page.locator('.toast:has-text("null")').count() === 0, 'toque no mar não gera aviso');
 
   // rodada 2: reforço com toques rápidos (mais toques do que exércitos) e depois ataque
   await myTurn(page, 'reinforce');
@@ -168,32 +155,19 @@ async function hostFlow(browser, base, dev, tag) {
   check(await page.locator('.toast-error').count() === 0, 'toques rápidos no reforço não geram rajada de erros');
   await shot(page, `${tag}-07-ataque-origem`);
 
-  // prepara um ataque garantido para ver ocupação
-  const pair = await page.evaluate(() => {
-    const ss = window.__app.session;
-    let found = null;
-    ss.__patch((f) => {
-      const mineT = Object.keys(f.owner).filter((t) => f.owner[t] === 'p1');
-      for (const t of mineT) {
-        const data = window.__TERR || null;
-        void data;
-      }
-    });
-    return found;
-  });
-  void pair;
+  // prepara um ataque para ver os dados e a ocupação
   const plan = await page.evaluate(async () => {
-    const D = await import('../js/map-data.js');
-    const ss = window.__app.session;
-    const f = ss.__full();
-    for (const t of D.TERRITORIES) {
+    const { getMap } = await import('../js/maps/index.js');
+    const f = window.__app.session.__full();
+    for (const t of getMap(f.mapId).data.TERRITORIES) {
       if (f.owner[t.id] !== 'p1') continue;
       const enemy = t.adj.find((n) => f.owner[n] !== 'p1');
       if (enemy) return { from: t.id, to: enemy };
     }
     return null;
   });
-  await page.evaluate(({ from, to }) => window.__app.session.__patch((f) => { f.armies[from] = 9; f.armies[to] = 3; }), plan);
+  await page.evaluate(({ from, to }) => window.__app.session.__patch((f) => { f.armies[from] = 9; f.armies[to] = 40; }), plan);
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
   await tapTerr(page, plan.from);
   await page.waitForSelector('.route');
   await page.evaluate(() => document.querySelector('.stub-map').dispatchEvent(new MouseEvent('click', { bubbles: true })));
@@ -204,58 +178,74 @@ async function hostFlow(browser, base, dev, tag) {
   await shot(page, `${tag}-08-ataque-alvos`);
   await tapTerr(page, plan.to);
   await page.waitForSelector('#btn-attack');
+  check(/^<1%/.test((await page.textContent('#odds')).trim()), 'chance 9 contra 40 aparece como <1%');
+  check(await page.locator('#roll[data-state="ready"] .die3').count() === 6, 'mesa pronta com 3 dados de cada lado');
   await shot(page, `${tag}-09-ataque-pronto`);
   await page.click('#btn-attack');
-  await page.waitForSelector('#roll');
-  await shot(page, `${tag}-10-dados`);
-  // garante conquista
-  await page.evaluate(({ to }) => window.__app.session.__patch((f) => { if (f.owner[to] !== 'p1') f.armies[to] = 1; }), plan);
-  const phaseNow = (await st(page)).turn.phase;
-  if (phaseNow === 'attack') {
-    if (await page.locator('#btn-blitz').count()) await page.click('#btn-blitz');
-    else { await tapTerr(page, plan.from); await tapTerr(page, plan.to); await page.click('#btn-blitz'); }
-  }
+  await page.waitForSelector('#roll[data-state="rolling"]');
+  await page.waitForTimeout(260);
+  await page.screenshot({ path: path.join(SHOTS, `${tag}-10a-dados-rolando.png`) });
+  await page.waitForSelector('#roll[data-state="done"]');
+  s = await st(page);
+  check(s.turn.lastRoll.a.length === 3 && s.turn.lastRoll.d.length === 3, 'ataque e defesa rolam 3 dados');
+  await shot(page, `${tag}-10b-dados-resultado`);
+  // tocar pula a animação
+  await waitFor(page, () => window.__app.selection.to || true);
+  if (await page.locator('#btn-attack').count() === 0) { await tapTerr(page, plan.from); await tapTerr(page, plan.to); }
+  const t0 = Date.now();
+  await page.click('#btn-attack');
+  await page.waitForSelector('#roll[data-state="rolling"]');
+  await page.evaluate(() => document.body.click());
+  await page.waitForSelector('#roll[data-state="done"]');
+  check(Date.now() - t0 < 600, `tocar pula a animação (${Date.now() - t0} ms)`);
+  // garante conquista com 3 dados
+  await page.evaluate(({ from, to }) => window.__app.session.__patch((f) => { f.armies[from] = 60; f.armies[to] = 1; }), plan);
+  await page.waitForTimeout(150);
+  if (await page.locator('#btn-blitz').count() === 0) { await tapTerr(page, plan.from); await tapTerr(page, plan.to); }
+  await page.click('#btn-blitz');
   await waitFor(page, () => window.__app.state.turn.phase === 'occupy');
-  await page.waitForSelector('#btn-occupy');
+  await page.waitForSelector('#btn-occupy-3');
+  check(await page.locator('[id^="btn-occupy-"]').count() === 3, 'ocupação oferece 1, 2 ou 3');
   await shot(page, `${tag}-11-ocupar`);
-  await page.click('#btn-occupy');
+  await page.click('#btn-occupy-2');
   await waitFor(page, () => window.__app.state.turn.phase === 'attack');
+  check((await st(page)).armies[plan.to] === 2, 'entraram 2 exércitos');
   await page.click('#btn-end-attack');
   await waitFor(page, () => window.__app.state.turn.phase === 'move');
   await shot(page, `${tag}-12-movimento`);
-  s = await st(page);
-  const mv = await page.evaluate(async () => {
-    const D = await import('../js/map-data.js');
-    const f = window.__app.state;
-    for (const t of D.TERRITORIES) {
-      if (f.owner[t.id] !== 'p1' || f.armies[t.id] < 2) continue;
-      const to = t.adj.find((n) => f.owner[n] === 'p1');
-      if (to) return { from: t.id, to };
-    }
-    return null;
-  });
-  if (mv) {
-    await tapTerr(page, mv.from);
-    await tapTerr(page, mv.to);
+  // dois movimentos no mesmo turno, do mesmo lugar para o vizinho recém-conquistado
+  for (const n of [1, 2]) {
+    if (await page.evaluate(() => !window.__app.selection.from)) await tapTerr(page, plan.from);
+    await tapTerr(page, plan.to);
     await page.waitForSelector('#btn-move');
-    await shot(page, `${tag}-13-mover-slider`);
+    if (n === 1) await shot(page, `${tag}-13-mover-slider`);
+    await page.fill('#slider', '3');
     await page.click('#btn-move');
-  } else {
-    await page.click('#btn-end-turn');
+    await waitFor(page, ({ to, n: k }) => window.__app.state.armies[to] === 2 + 3 * k, { to: plan.to, n });
   }
+  s = await st(page);
+  check(s.turn.phase === 'move' && s.turn.arrived[plan.to] === 6, 'vários movimentos; quem chegou fica marcado');
+  await shot(page, `${tag}-13b-depois-de-mover`);
+  await page.click('#btn-end-turn');
   await waitFor(page, () => window.__app.state.players[window.__app.state.turn.idx].id !== 'p1');
+  check((await st(page)).players[0].cards.length === 1, 'conquistou: ganhou uma carta');
   await page.waitForSelector('.panel-wait');
   await shot(page, `${tag}-14-vez-do-outro`);
 
-  // cartas, objetivo, histórico, menu
-  await page.evaluate(() => window.__STUB_DELAY = 100000);
-  await page.evaluate(() => window.__app.session.__patch((f) => { f.players[0].cards = ['sol', 'sol', 'onda', 'montanha', 'sol']; }));
+  // cartas (território, símbolo, coringa), objetivo, histórico, menu
+  await page.evaluate(() => { window.__STUB_DELAY = 100000; });
+  await page.evaluate(() => window.__app.session.__patch((f) => {
+    const own = Object.keys(f.owner).filter((t) => f.owner[t] === 'p1');
+    f.players[0].cards = [
+      { terr: own[0], sym: 'sol' }, { terr: 'pequenas-antilhas', sym: 'sol' }, { terr: null, sym: 'coringa' },
+      { terr: own[1], sym: 'montanha' }, { terr: 'noroeste-canada', sym: 'onda' },
+    ];
+  }));
   await page.waitForSelector('#btn-cards .badge:text("5")');
   await page.click('#btn-cards');
   await page.waitForSelector('.sheet-cards');
-  await page.click('.game-card:nth-child(1)');
-  await page.click('.game-card:nth-child(2)');
-  await page.click('.game-card:nth-child(5)');
+  check(await page.locator('.game-card').count() === 5, 'cinco cartas na mão');
+  check(await page.locator('.game-card:has-text("Noroeste do Canadá")').count() === 1 && await page.locator('.game-card:has-text("Coringa")').count() === 1, 'carta mostra o território e o coringa');
   await shot(page, `${tag}-15-cartas`);
   await page.keyboard.press('Escape');
   await page.click('#btn-mission');
@@ -268,29 +258,44 @@ async function hostFlow(browser, base, dev, tag) {
   await page.keyboard.press('Escape');
   await page.click('#btn-menu');
   await page.waitForSelector('.sheet-menu');
+  await page.click('#menu-sound');
+  check(await page.locator('#menu-sound[aria-checked="false"]').count() === 1 && await page.evaluate(() => localStorage.getItem('conquista.som')) === '0', 'som desliga e a escolha fica salva');
+  await page.click('.sheet-menu .seg:has-text("Rápida")');
+  check(await page.evaluate(() => window.__app.session.__fast) === true, 'velocidade rápida vale para os bots');
   await shot(page, `${tag}-18-menu`);
   await page.keyboard.press('Escape');
 
-  // troca obrigatória na minha vez
-  await page.evaluate(() => window.__app.session.__patch((f) => { f.turn.idx = 0; f.turn.phase = 'reinforce'; f.turn.toPlace = 5; f.turn.round = 2; }));
+  // reforço com bônus preso à região e troca obrigatória
+  await page.evaluate(() => window.__app.session.__patch((f) => {
+    for (const t of ['venezuela', 'guianas', 'colombia', 'equador', 'peru', 'bolivia']) f.owner[t] = 'p1';
+    Object.assign(f.turn, { idx: 0, phase: 'reinforce', round: 4, free: 0, regional: { andino: 3 }, toPlace: 3 });
+  }));
   await page.waitForSelector('#must-trade');
   await page.waitForSelector('.sheet-cards');
   await page.keyboard.press('Escape');
   await shot(page, `${tag}-19-troca-obrigatoria`);
   await page.click('#btn-panel-cards');
-  await page.click('.game-card:nth-child(1)');
-  await page.click('.game-card:nth-child(2)');
-  await page.click('.game-card:nth-child(5)');
+  await page.waitForSelector('#btn-trade:not([disabled])');
+  check(await page.locator('.game-card[aria-pressed="true"]').count() === 3, 'melhor troca já vem marcada');
   await page.click('#btn-trade');
   await waitFor(page, () => window.__app.state.players[0].cards.length === 2);
-  check(true, 'troca de cartas enviada');
-  await page.waitForSelector('.calc-item:has-text("da troca")');
+  s = await st(page);
+  check(s.turn.free >= 4 && s.trades >= 1, 'exércitos da troca são livres');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#reinf-detail');
+  check(/3 só em/.test(await page.textContent('#reinf-detail')), 'painel separa o que é livre do que é da região');
+  await shot(page, `${tag}-19b-livre-e-regional`);
 
   // erro da sessão e status
   await page.evaluate(() => { window.__app.session.__emit('error', 'Esse território não é seu.'); window.__app.session.__emit('status', 'reconectando'); });
   await page.waitForSelector('.toast-error');
   await shot(page, `${tag}-20-erro-reconectando`);
   await page.evaluate(() => window.__app.session.__emit('status', 'online'));
+
+  // tempo esgotado: todos são avisados
+  await page.evaluate(() => window.__app.session.__push([{ type: 'timeout', who: 'p2' }]));
+  await page.waitForSelector('.toast:has-text("acabou")');
+  check(true, 'aviso de tempo esgotado');
 
   // fim de jogo
   await page.evaluate(() => window.__app.session.__patch((f) => { f.turn.phase = 'over'; f.winner = 'p1'; }));
@@ -367,11 +372,13 @@ async function localFlow(browser, base, dev, tag) {
   await page.waitForSelector('.panel-place');
   check(await page.locator('#btn-mission:visible').count() === 1, 'objetivo aparece depois da passagem');
   await shot(page, `${tag}-42-local-vez`);
-  // completa a distribuição do primeiro e verifica a passagem seguinte
+  check((await page.evaluate(() => window.__app.session.__began)) === 1, 'o relógio só começa depois da passagem');
+  // o primeiro coloca tudo e a vez passa ao próximo
   const s = await st(page);
   const cur = s.players[s.turn.idx].id;
   const t = Object.keys(s.owner).find((k) => s.owner[k] === cur);
   await tapTerr(page, t);
+  await page.waitForSelector('#btn-all:not([disabled])');
   await page.click('#btn-all');
   await page.waitForSelector('#btn-handoff');
   check((await page.textContent('.handoff-name')) === 'Rafael', 'passagem para o próximo humano');
@@ -400,30 +407,53 @@ async function landscape(browser, base) {
   await page.click('#btn-local-start');
   await page.waitForSelector('.panel-place');
   await shot(page, 'paisagem-01-jogo');
+  // ataque na paisagem: mesa de dados e botões cabem
+  const plan = await page.evaluate(async () => {
+    const { getMap } = await import('../js/maps/index.js');
+    const f = window.__app.session.__full();
+    const t = getMap(f.mapId).data.TERRITORIES.find((x) => f.owner[x.id] === 'p1' && x.adj.some((n) => f.owner[n] !== 'p1'));
+    const to = t.adj.find((n) => f.owner[n] !== 'p1');
+    window.__app.session.__patch((g) => { Object.assign(g.turn, { round: 2, phase: 'attack', free: 0, regional: {}, toPlace: 0 }); g.armies[t.id] = 9; g.armies[to] = 9; });
+    return { from: t.id, to };
+  });
+  await tapTerr(page, plan.from);
+  await tapTerr(page, plan.to);
+  await page.waitForSelector('#btn-attack');
+  await shot(page, 'paisagem-02-ataque');
+  const box = await page.locator('#btn-attack').boundingBox();
+  check(box.y + box.height <= 390, 'paisagem: Atacar dentro da tela');
   await ctx.close();
 }
 
 (async () => {
-  const srv = await serve();
-  const base = `http://127.0.0.1:${srv.address().port}`;
+  const { srv, base } = await serve();
   const browser = await chromium.launch();
   const iphone = { ...devices['iPhone 13'] };
   const ipad = { viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true, userAgent: devices['iPad (gen 7)'].userAgent };
-  try {
-    await hostFlow(browser, base, iphone, 'iphone');
-    await guestFlow(browser, base, iphone, 'iphone');
-    await localFlow(browser, base, iphone, 'iphone');
-    await hostFlow(browser, base, ipad, 'ipad');
-    await localFlow(browser, base, ipad, 'ipad');
-    await landscape(browser, base);
-  } catch (e) {
-    console.error('ERRO NO FLUXO:', e.message);
-    if (lastPage) await lastPage.screenshot({ path: path.join(SHOTS, 'falha.png') }).catch(() => {});
-    checks.push([false, e.message.split('\n')[0]]);
-  } finally {
-    await browser.close();
-    srv.close();
+  const pc = { viewport: { width: 1366, height: 768 } };
+  const flows = {
+    'iphone-anfitriao': () => hostFlow(browser, base, iphone, 'iphone'),
+    'iphone-convidado': () => guestFlow(browser, base, iphone, 'iphone'),
+    'iphone-local': () => localFlow(browser, base, iphone, 'iphone'),
+    'ipad-anfitriao': () => hostFlow(browser, base, ipad, 'ipad'),
+    'ipad-local': () => localFlow(browser, base, ipad, 'ipad'),
+    'pc-anfitriao': () => hostFlow(browser, base, pc, 'pc'),
+    'pc-convidado': () => guestFlow(browser, base, pc, 'pc'),
+    paisagem: () => landscape(browser, base),
+  };
+  const only = (process.env.SO || '').split(',').filter(Boolean);
+  for (const [name, flow] of Object.entries(flows)) {
+    if (only.length && !only.some((o) => name.includes(o))) continue;
+    try {
+      await flow();
+    } catch (e) {
+      console.error(`ERRO NO FLUXO ${name}:`, e.message.slice(0, 600));
+      if (lastPage) await lastPage.screenshot({ path: path.join(SHOTS, `falha-${name}.png`) }).catch(() => {});
+      checks.push([false, `${name}: ${e.message.split('\n')[0]}`]);
+    }
   }
+  await browser.close();
+  srv.close();
   for (const e of errors) console.log('  ', e);
   const failed = checks.filter((c) => !c[0]);
   console.log(`\n${checks.length - failed.length}/${checks.length} verificações ok; ${errors.length} erros de página`);
