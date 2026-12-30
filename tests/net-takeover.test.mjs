@@ -601,3 +601,62 @@ test('entrega da sala: o salvo deixa de valer na hora e não atropela uma sala c
   beto.leave();
   outra.leave();
 });
+
+// ---------- terceira conferência ----------
+
+test('quem dormiu durante a revanche entra nela, e não ressuscita a partida anterior', async () => {
+  const { net, devs, ts, host, guests: [beto, caio] } = await table();
+  const salvo = JSON.parse(devs[0].hist.filter(([k]) => k === STORE_HOST).at(-1)[1]);
+  assert.match(salvo.gid, /^1-/);
+  ts[0].cut();
+  await until(() => beto.canTakeOver);
+  devs[1].use();
+  await beto.takeOver();
+  await until(() => caio.status === 'online');
+  await tick(50);
+  ts[2].cut(); // Caio dorme na época 1
+  await tick(30);
+  ts[1].cut();
+  net.listeners.clear();
+  device().use();
+  let cedeu = false;
+  const revanche = await createHost({
+    name: 'Ana', transport: net.transport(), botDelay: 0, checkMovedMs: 30, takeover: { ...salvo, epoch: 0, gid: '2-revanche', full: { ...salvo.full, seq: 0 } },
+  });
+  revanche.on('moved', () => { cedeu = true; });
+  ts[2].back();
+  await until(() => caio.status === 'online' && caio.lobby.host === 'p1', 'Caio entrar na revanche');
+  await tick(300);
+  assert.equal(cedeu, false);
+  assert.equal(caio.status, 'online');
+  caio.leave();
+  host.leave({ closeRoom: true });
+  revanche.leave({ closeRoom: true });
+});
+
+test('lugar trocado: procura nos vizinhos antes de entrar como gente nova', async () => {
+  const net = memoryNetwork();
+  const [da, db] = [device(), device()];
+  da.use();
+  const host = await createHost({ name: 'Ana', transport: net.transport(), botDelay: 0, resume: false });
+  db.use();
+  localStorage.setItem(STORE_GUEST, JSON.stringify({ code: host.code, name: 'Beto', pid: 'p7', token: 'x'.repeat(24), epoch: 0 }));
+  const beto = await joinRoom(host.code, { name: 'Beto', transport: net.transport(), ...FAST });
+  assert.equal(beto.status, 'online');
+  assert.notEqual(beto.me, 'p7');
+  beto.leave();
+  host.leave();
+});
+
+test('reabrir a sala como dono apaga o lugar de convidado que sobrou da entrega sem resposta', async () => {
+  const { net, devs, host, guests: [beto] } = await table(['Beto']);
+  net.mute(beto);
+  devs[0].use();
+  await host.leave();
+  assert.ok(savedHostGame());
+  const de = await createHost({ name: 'Ana', transport: net.transport(), resume: true });
+  assert.equal(de.code, host.code);
+  await de.leave({ closeRoom: true });
+  assert.equal(lastRoom(), null);
+  beto.leave();
+});

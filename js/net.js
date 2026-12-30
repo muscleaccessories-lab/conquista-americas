@@ -90,6 +90,9 @@ export function randomCode() {
 const roomId = (code, epoch) => PEER_PREFIX + code + (epoch ? `-${epoch}` : '');
 const validEpoch = (n) => Number.isInteger(n) && n >= 0 && n < 1000;
 
+// A identidade da partida começa pelo número dela na sala: a revanche vale mais que a partida anterior.
+const matchNo = (gid) => (typeof gid === 'string' && /^\d{1,6}-/.test(gid) ? parseInt(gid, 10) : 0);
+
 // Primeira promessa que der certo; as que derem certo depois são descartadas. Sem nenhuma, vale uma
 // recusa definitiva ou, se não houve, o erro da primeira da lista (o endereço atual da sala).
 function firstOf(list, discard) {
@@ -683,6 +686,8 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     if (typeof saved.me === 'string') me = saved.me;
     if (validEpoch(saved.epoch)) epoch = saved.epoch;
     if (typeof saved.gid === 'string') gid = saved.gid;
+    const seatHere = store.get(STORE_GUEST); // sobra de uma entrega que ninguém confirmou: aqui sou o dono
+    if (!takeover && seatHere && seatHere.code === code) store.remove(STORE_GUEST);
     players.forEach((p) => {
       if (p.isBot) return;
       p.online = p.id === me;
@@ -796,8 +801,11 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     checks += 1;
     const at = nearby(epoch, checks);
     const found = (await Promise.all(at.map((k) => probe(t, code, k, me, token)))).filter(Boolean)
-      .filter((g) => (g.gid === gid ? g.seq > seqNow() || (g.seq === seqNow() && g.epoch > epoch) : g.epoch > epoch))
-      .sort((a, b) => b.seq - a.seq || b.epoch - a.epoch);
+      .filter((g) => {
+        if (g.gid === gid) return g.seq > seqNow() || (g.seq === seqNow() && g.epoch > epoch);
+        return (matchNo(g.gid) - matchNo(gid) || g.epoch - epoch) > 0;
+      })
+      .sort((a, b) => matchNo(b.gid) - matchNo(a.gid) || b.seq - a.seq || b.epoch - a.epoch);
     lastCheck = Date.now();
     checking = false;
     if (found.length && !closing && playing()) stepDown(found[0].epoch);
@@ -1143,7 +1151,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       const staying = players.filter((x) => !x.gone);
       if (staying.length >= 2) players = staying;
       else for (const x of players) if (x.gone) Object.assign(x, { isBot: true, token: null, online: true, offlineSince: null, gone: false });
-      gid = randomToken();
+      gid = `${Math.min(matchNo(gid) + 1, 999999)}-${randomToken()}`;
       startRunner(createGame({
         players: players.map(({ id, name: n, isBot }) => ({ id, name: n, isBot })),
         mode,
@@ -1359,8 +1367,9 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   // Sala que não serve para voltar: cópia atrasada desta partida ou, em endereço antigo, outra partida.
   function behind(g) {
     if (!session.state || !gid) return false;
-    if (g.gid !== gid) return g.epoch < epoch;
-    return g.epoch < epoch ? g.seq <= session.state.seq : g.seq < session.state.seq;
+    if (g.gid !== gid) return (matchNo(g.gid) - matchNo(gid) || g.epoch - epoch) < 0;
+    if (g.epoch < epoch) return g.seq <= session.state.seq;
+    return g.seq < session.state.seq && backupFresh(); // sem cópia para assumir, melhor uma jogada a menos do que ficar de fora
   }
 
   // Bate num endereço. Com lugar guardado, só se apresenta a uma sala que prove conhecer o token.
@@ -1369,21 +1378,21 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     if (!seat || !canProve()) return { c, hello: { t: 'hello', name: myName, token } };
     const g = await greet(c, seat, token);
     if (g && g.proven && !behind(g)) return { c, checked: true, hello: { t: 'hello', name: myName, sig: g.sig } };
-    if (g && !g.proven && k === epoch && inRunningGame()) {
-      c.close();
-      throw Object.assign(new Error('Seu lugar nesta sala não está mais disponível.'), { fatal: true });
-    }
-    if (g && !g.proven && k === epoch) { // a sala é esta, mas o lugar não é mais meu: entra como gente nova, se couber
-      const fresh = randomToken();
-      return { c, fresh, hello: { t: 'hello', name: myName, token: fresh } };
-    }
     c.close();
+    if (g && !g.proven && k === epoch) throw Object.assign(new Error('A sala não reconhece este lugar.'), { code: 'unproven' });
     throw Object.assign(new Error(g ? 'Sala não encontrada. Confira o código.' : 'A sala não respondeu.'), g ? { code: 'peer-unavailable' } : {});
   }
 
   // `n`: número da tentativa; a partir da segunda procura também nos endereços das trocas de dono.
   async function connectOnce(n = 0) {
-    const { c, hello, fresh, checked } = await firstOf([epoch, ...nearby(epoch, n)].map(knock), (x) => x.c.close());
+    const { c, hello, fresh, checked } = await firstOf([epoch, ...nearby(epoch, n)].map(knock), (x) => x.c.close())
+      .catch(async (e) => {
+        // O lugar só é dado como perdido depois de procurar a sala também nos endereços vizinhos.
+        if (e.code !== 'unproven' || n === 0) throw e;
+        if (inRunningGame()) throw Object.assign(new Error('Seu lugar nesta sala não está mais disponível.'), { fatal: true });
+        const other = randomToken(); // entra como gente nova, se couber
+        return { c: await t.connect(roomId(code, epoch)), fresh: other, hello: { t: 'hello', name: myName, token: other } };
+      });
     if (cancelled()) { c.close(); throw new Error('Entrada cancelada.'); } // nem se apresenta: não mexe no lugar guardado
     return new Promise((resolve, reject) => {
       let welcomed = false;
@@ -1500,7 +1509,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     let wait = 1000;
     let tries = 0;
     // Enquanto houver a oferta de assumir, continua procurando: o dono pode voltar.
-    while (!left && !taking && !kicked && (session.canTakeOver || Date.now() - started < reconnectWindowMs)) {
+    while (!left && !taking && !kicked && (session.canTakeOver || asking || Date.now() - started < reconnectWindowMs)) {
       try {
         // Também procura a sala no endereço seguinte, caso outra pessoa tenha assumido.
         const c = await connectOnce(tries);
@@ -1570,6 +1579,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     const started = Date.now();
     for (let n = 0; ; n++) {
       try { conn = await connectOnce(n); break; } catch (e) {
+        if (e.code === 'unproven' && n === 0 && !cancelled()) continue; // procura nos vizinhos antes de entrar como gente nova
         if (e.fatal || cancelled() || Date.now() - started > waitMs) throw e;
         onWaiting(e);
         await sleep(1500);
