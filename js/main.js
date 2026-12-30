@@ -183,6 +183,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
 
   let tricks = null; // folha de truques aberta
   function openTricks() {
+    if (!session || !session.tricks) { ui.closeSheet(); return; }
     tricks = ui.tricksSheet({ read: () => session && session.tricks, onTrick: (cmd) => session.trick(cmd), gift: engine.TRICK_GIFT });
     openSheet({ ...tricks, onClose: () => { tricks = null; } });
   }
@@ -398,6 +399,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
 
   async function rejoin(code, n) {
     const keep = gen;
+    if (tricks) ui.closeSheet(); // a sala não é mais daqui
     if (game) game.setStatus('reconectando');
     ui.toast('Outra pessoa assumiu a sala enquanto você estava fora. Voltando…', 'info', 5000);
     try {

@@ -1452,8 +1452,9 @@ export function tricksSheet({ read, onTrick, gift }) {
     if (!t) { closeSheet(); return; }
     drawn = JSON.stringify(t);
     const focus = box.contains(document.activeElement) ? document.activeElement.id : null;
-    const p = t.others.find((x) => x.id === picked) || t.others[0];
-    picked = p ? p.id : null;
+    // quem estava escolhido saiu da partida: ninguém fica escolhido, para o próximo toque não pegar outro
+    if (picked === null && t.others.length) picked = t.others[0].id;
+    const p = t.others.find((x) => x.id === picked);
     box.replaceChildren(
       h('h3', { class: 'section-title' }, 'Para você'),
       h('div', { class: 'list' },

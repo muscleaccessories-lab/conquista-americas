@@ -1676,7 +1676,7 @@ export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos
     session.trick = (cmd) => {
       try { if (runner.trick(id, cmd)) refresh([]); return true; } catch (e) { ev.emit('error', e.message); return false; }
     };
-    Object.defineProperty(session, 'tricks', { get: () => (runner.full.turn.phase === 'over' ? null : tricksOf(runner.full, id)) });
+    Object.defineProperty(session, 'tricks', { get: () => tricksOf(runner.full, id) });
   }
 
   function notLocal() {

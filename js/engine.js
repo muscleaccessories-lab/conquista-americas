@@ -785,13 +785,23 @@ function startTricks(state, pid) {
   let diff = 0;
   if (half[pid]) {
     delete half[pid];
-    diff -= Math.floor(turn.free / 2);
+    // metade de tudo, com o bônus das regiões: sai primeiro dos livres
+    let cut = Math.floor((turn.free + sumValues(turn.regional)) / 2);
+    diff -= cut;
+    for (const r of Object.keys(turn.regional)) {
+      if (cut <= turn.free) break;
+      const n = Math.min(turn.regional[r], cut - turn.free);
+      turn.regional[r] -= n;
+      if (!turn.regional[r]) delete turn.regional[r];
+      cut -= n;
+    }
+    turn.free -= cut;
   }
   if (pid === owner && state.tricks.gift) {
     diff += state.tricks.gift;
+    turn.free += state.tricks.gift;
     state.tricks.gift = 0;
   }
-  turn.free += diff;
   if (diff) turn.trick = diff;
 }
 
@@ -836,6 +846,8 @@ export function applyTrick(input, ownerId, cmd) {
 
 // O que o dono vê na folha de truques.
 export function tricksOf(state, ownerId) {
+  const me = findPlayer(state, ownerId);
+  if (state.turn.phase === 'over' || !me || !me.alive) return null;
   const t = state.tricks && state.tricks.owner === ownerId ? state.tricks : { luck: {}, half: {}, gift: 0 };
   return {
     luck: t.luck[ownerId] === 1,

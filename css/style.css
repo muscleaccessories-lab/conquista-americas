@@ -896,6 +896,7 @@ h1, h2, h3, p { margin: 0; }
 .talk-input { flex: 1; min-width: 0; font-size: 16px; }
 
 /* Truques do dono da sala */
+#home-mark { touch-action: manipulation; }
 .sheet-tricks .setting .list-text { padding: 4px 0; }
 .trick-who { display: flex; flex-wrap: wrap; gap: 8px; }
 .trick-player { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; max-width: 100%; padding: 0 14px 0 12px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--surface); color: var(--ink); font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; }

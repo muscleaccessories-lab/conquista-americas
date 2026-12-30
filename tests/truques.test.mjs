@@ -35,11 +35,23 @@ test('metade do reforço vale uma vez só e nunca zera', () => {
   s = trick(s, { kind: 'half', target: 'p2', on: true });
   s = until(s, 'p2');
   const r = reinforcementsFor(s, 'p2');
-  assert.equal(s.turn.free, Math.ceil(r.base / 2));
-  assert.equal(s.turn.trick, -Math.floor(r.base / 2));
-  assert.equal(s.turn.toPlace, r.total - Math.floor(r.base / 2));
+  assert.equal(s.turn.trick, -Math.floor(r.total / 2));
+  assert.equal(s.turn.toPlace, Math.ceil(r.total / 2));
   s = until(s, 'p2');
   assert.equal(s.turn.free, reinforcementsFor(s, 'p2').base);
+});
+
+test('metade do reforço corta também o bônus das regiões', () => {
+  let s = createGame({ players: people(2), seed: 3, mapId: 'americas' });
+  while (cur(s) !== 'p1') s = pass(s);
+  for (const t of Object.keys(s.owner)) s.owner[t] = 'p2'; // tem todas as regiões
+  s.owner[Object.keys(s.owner)[0]] = 'p1';
+  s = until(trick(s, { kind: 'half', target: 'p2', on: true }), 'p2');
+  const r = reinforcementsFor(s, 'p2');
+  assert.ok(r.regions.length > 1);
+  assert.equal(s.turn.toPlace, Math.ceil(r.total / 2));
+  assert.equal(s.turn.toPlace, s.turn.free + Object.values(s.turn.regional).reduce((a, b) => a + b, 0));
+  assert.ok(s.turn.free >= 0 && Object.values(s.turn.regional).every((n) => n > 0));
 });
 
 test('sorte e azar mudam a média dos dados; sem truque, a rolagem é a de sempre', () => {
