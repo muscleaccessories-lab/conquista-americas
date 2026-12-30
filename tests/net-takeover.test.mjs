@@ -7,8 +7,9 @@ import {
 import { createGame, botAction, STATE_VERSION } from '../js/engine.js';
 
 const STORE_HOST = 'conquista-americas:host';
+const STORE_GUEST = 'conquista-americas:guest';
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, what = 'condição', ms = 6000) {
+async function until(fn, what = 'condição', ms = 15000) {
   const t0 = Date.now();
   while (!fn()) {
     if (Date.now() - t0 > ms) throw new Error(`não aconteceu: ${what}`);
@@ -19,12 +20,14 @@ async function until(fn, what = 'condição', ms = 6000) {
 // Um localStorage por aparelho: troca o global antes de cada passo daquele aparelho.
 function device() {
   const mem = new Map();
+  const hist = []; // tudo que já foi gravado: os aparelhos do teste dividem o mesmo global
   return {
     mem,
+    hist,
     use() {
       globalThis.localStorage = {
         getItem: (k) => (mem.has(k) ? mem.get(k) : null),
-        setItem: (k, v) => mem.set(k, String(v)),
+        setItem: (k, v) => { mem.set(k, String(v)); hist.push([k, String(v)]); },
         removeItem: (k) => mem.delete(k),
       };
     },
@@ -37,6 +40,9 @@ function memoryNetwork() {
   const net = {
     listeners,
     sent: [],
+    byMe: new Map(), // sessão -> { close, mute } da última conexão do aparelho dela
+    closeOne: (s) => net.byMe.get(s).close(),
+    mute: (s) => { net.byMe.get(s).muted = true; },
     // Cada aparelho tem o seu transporte; `off` corta esse aparelho da rede.
     transport() {
       const mine = { off: false };
@@ -60,7 +66,7 @@ function memoryNetwork() {
           const b = { msg: [], close: [], closed: false };
           const closeBoth = () => { for (const s of [a, b]) if (!s.closed) { s.closed = true; s.close.forEach((cb) => cb()); } };
           const mk = (self, other) => ({
-            send(m) { if (!self.closed) { net.sent.push(m); const c = structuredClone(m); setImmediate(() => !other.closed && other.msg.forEach((cb) => cb(c))); } },
+            send(m) { if (!self.closed && !self.muted) { net.sent.push(m); const c = structuredClone(m); setImmediate(() => !other.closed && !other.muted && other.msg.forEach((cb) => cb(c))); } },
             onMessage(cb) { self.msg.push(cb); },
             onClose(cb) { self.close.push(cb); },
             close() { setImmediate(closeBoth); },
@@ -68,6 +74,7 @@ function memoryNetwork() {
           if (!live.has(id)) live.set(id, new Set());
           live.get(id).add(closeBoth);
           setImmediate(() => on(mk(b, a)));
+          mine.last = { close: closeBoth, get muted() { return a.muted; }, set muted(v) { a.muted = v; } };
           return Promise.resolve(mk(a, b));
         },
       };
@@ -76,7 +83,7 @@ function memoryNetwork() {
   return net;
 }
 
-const FAST = { takeoverMs: 40, hostOptions: { botDelay: 0, checkMovedMs: 30 } };
+const FAST = { takeoverMs: 40, probeMs: 300, hostOptions: { botDelay: 0, checkMovedMs: 30 } };
 
 async function table(names = ['Beto', 'Caio']) {
   const net = memoryNetwork();
@@ -88,6 +95,7 @@ async function table(names = ['Beto', 'Caio']) {
   for (let i = 0; i < names.length; i++) {
     devs[i + 1].use();
     guests.push(await joinRoom(host.code, { name: names[i], transport: ts[i + 1], ...FAST }));
+    net.byMe.set(guests[i], ts[i + 1].mine.last);
   }
   await until(() => host.lobby.players.length === names.length + 1);
   devs[0].use();
@@ -168,14 +176,18 @@ test('dono sai pelo menu: a sala passa na hora, sem espera, e o lugar dele fica 
   for (const g of [beto, caio]) g.on('kicked', () => { kicked++; });
   devs[0].use();
   host.leave();
-  assert.deepEqual(lastRoom(), { code: host.code, name: 'Ana' });
   assert.deepEqual(await got, { from: 'Ana' });
+  const seat = () => devs[0].hist.find(([k, v]) => k === STORE_GUEST && JSON.parse(v).name === 'Ana');
+  await until(seat, 'lugar guardado');
+  assert.equal(JSON.parse(seat()[1]).code, host.code);
+  await until(() => !savedHostGame());
   devs[1].use();
   const novo = await beto.takeOver();
   await until(() => caio.status === 'online' && caio.lobby.host === novo.me, 'Caio achar a sala');
   assert.equal(kicked, 0);
   assert.equal(novo.lobby.players.find((p) => p.id === 'p1').online, false);
   devs[0].use();
+  devs[0].mem.set(...seat());
   const ana = await joinRoom(host.code, { name: 'Ana', transport: ts[0], ...FAST });
   assert.equal(ana.me, 'p1', 'volta ao mesmo lugar');
   // Segunda troca: o novo dono também pode sair, e a sala segue.
@@ -298,4 +310,172 @@ test('conversa: chega a todos com autor certo, limpa o texto, limita o ritmo e q
 test('cleanChat: corta no limite sem partir emoji e recusa o que não é texto', () => {
   assert.equal([...cleanChat('😀'.repeat(300))].length, CHAT_MAX);
   for (const bad of [null, 5, {}, ['a'], '', ' \n ', '\u200b']) assert.equal(cleanChat(bad), null);
+});
+
+// ---------- achados da revisão independente ----------
+
+test('quem caiu foi o convidado: com a sala no ar ele volta para ela em vez de assumir', async () => {
+  const { net, ts, host, guests: [beto, caio] } = await table();
+  const real = ts[1].connect;
+  let blocked = true;
+  // A rede de Beto só diz que não achou a sala; Ana e Caio seguem jogando.
+  ts[1].connect = (id) => (blocked ? Promise.reject(Object.assign(new Error('Sala não encontrada.'), { code: 'peer-unavailable' })) : real(id));
+  net.closeOne(beto);
+  await until(() => beto.canTakeOver, 'oferta (a rede de Beto está cega)');
+  blocked = false;
+  await assert.rejects(beto.takeOver(), /A sala voltou/);
+  assert.equal(beto.isHost, false);
+  await until(() => beto.status === 'online', 'Beto de volta à sala de Ana');
+  assert.equal(beto.lobby.host, 'p1');
+  assert.ok(!net.listeners.has(`${PEER_PREFIX}${host.code}-1`), 'nenhuma sala paralela');
+  [beto, caio].forEach((x) => x.leave());
+  host.leave({ closeRoom: true });
+});
+
+test('uma falha só não basta para oferecer, e dormir zera a conta', async () => {
+  const { ts, host, guests: [beto, caio] } = await table();
+  ts[0].cut();
+  await tick(400);
+  assert.equal(beto.canTakeOver, false, 'ainda não houve duas buscas');
+  ts[0].back();
+  await until(() => beto.status === 'online');
+  [beto, caio].forEach((x) => x.leave());
+  host.leave({ closeRoom: true });
+});
+
+test('duas salas da mesma partida: vale a mais adiantada, seja qual for a época', async () => {
+  const { devs, ts, host, guests: [beto, caio] } = await table();
+  // Na vez de Ana, Beto assume com ela isolada; Ana segue jogando a vez dela e fica à frente.
+  for (let i = 0; i < 60 && host.state.players[host.state.turn.idx].id !== 'p1'; i++) {
+    const st = host.state;
+    const cur = st.players[st.turn.idx].id;
+    const s = [beto, caio].find((x) => x.me === cur);
+    s.send(botAction(s.state, cur));
+    await until(() => host.state.seq > st.seq);
+    await tick(10);
+  }
+  ts[0].cut();
+  await until(() => beto.canTakeOver);
+  devs[1].use();
+  const novo = await beto.takeOver();
+  await until(() => caio.status === 'online' && caio.lobby.host === novo.me);
+  let cedeu = null;
+  novo.on('moved', (x) => { cedeu = x; });
+  let anaCedeu = false;
+  host.on('moved', () => { anaCedeu = true; });
+  devs[0].use();
+  host.send(botAction(host.state, 'p1'));
+  assert.ok(host.state.seq > novo.state.seq);
+  ts[0].back();
+  await until(() => cedeu || anaCedeu, 'uma das salas ceder');
+  assert.equal(anaCedeu, false, 'a partida mais adiantada fica');
+  await until(() => caio.status === 'online' && caio.lobby.host === 'p1', 'Caio de volta à sala de Ana');
+  assert.equal(caio.state.seq, host.state.seq);
+  caio.leave();
+  host.leave({ closeRoom: true });
+});
+
+test('lugar passado ao computador: quem volta é avisado e não recebe a oferta de assumir', async () => {
+  const { net, host, guests: [beto, caio] } = await table();
+  net.closeOne(beto);
+  host.removePlayer(beto.me);
+  const msg = await new Promise((r) => { beto.on('error', r); });
+  assert.match(msg, /já começou|disponível/);
+  await tick(200);
+  assert.equal(beto.canTakeOver, false);
+  await assert.rejects(beto.takeOver());
+  caio.leave();
+  host.leave({ closeRoom: true });
+});
+
+test('sala que trocou de dono várias vezes ainda é encontrada por quem ficou fora', async () => {
+  const { net, devs, ts, host, guests: [beto, caio] } = await table();
+  devs[2].use();
+  caio.leave(); // guarda o lugar na época 0
+  await until(() => host.lobby.players.some((p) => !p.online));
+  let [dono, outro, dDono, dOutro] = [host, beto, devs[0], devs[1]];
+  let [tDono, tOutro] = [ts[0], ts[1]];
+  for (let i = 0; i < 4; i++) {
+    const got = new Promise((r) => { outro.on('inherit', r); });
+    await until(() => dono.heir);
+    await tick(20);
+    dDono.use();
+    dono.leave();
+    await got;
+    await tick(40);
+    dOutro.use();
+    const novo = await outro.takeOver();
+    await tick(350);
+    dDono.use();
+    const volta = await joinRoom(host.code, { name: 'x', transport: tDono, ...FAST, waitMs: 5000 });
+    [dono, outro, dDono, dOutro, tDono, tOutro] = [novo, volta, dOutro, dDono, tOutro, tDono];
+    await until(() => outro.state);
+  }
+  assert.ok(net.listeners.has(`${PEER_PREFIX}${host.code}-4`));
+  devs[2].use();
+  const de_volta = await joinRoom(host.code, { name: 'Caio', transport: ts[2], ...FAST, waitMs: 20000 });
+  assert.equal(de_volta.me, 'p3');
+  [de_volta, outro].forEach((x) => x.leave());
+  dono.leave({ closeRoom: true });
+});
+
+test('dono recarrega a página: as mensagens novas dele chegam', async () => {
+  const { devs, ts, host, guests: [beto, caio] } = await table();
+  for (let i = 0; i < 3; i++) host.chat(`antes ${i}`);
+  await until(() => beto.messages.length === 3);
+  const saved = devs[0].mem.get(STORE_HOST);
+  ts[0].cut();
+  ts[0].mine.saved = [];
+  ts[0].back();
+  devs[0].use();
+  devs[0].mem.set(STORE_HOST, saved);
+  const de_novo = await createHost({ transport: ts[0], botDelay: 0, checkMovedMs: 1e6 });
+  await until(() => beto.status === 'online' && caio.status === 'online');
+  de_novo.chat('depois');
+  await until(() => beto.messages.some((m) => m.text === 'depois'), 'mensagem nova');
+  [beto, caio].forEach((x) => x.leave());
+  de_novo.leave({ closeRoom: true });
+  host.leave({ closeRoom: true });
+});
+
+test('sair com o herdeiro mudo: tenta o próximo; sem ninguém, a partida fica salva com o dono', async () => {
+  const { net, devs, host, guests: [beto, caio] } = await table();
+  net.mute(beto);
+  const got = new Promise((r) => { caio.on('inherit', r); });
+  devs[0].use();
+  host.leave();
+  await got;
+  await until(() => !savedHostGame(), 'entrega confirmada');
+  devs[2].use();
+  const novo = await caio.takeOver();
+  assert.equal(novo.isHost, true);
+  beto.leave();
+  novo.leave({ closeRoom: true });
+
+  const m = await table(['Beto']);
+  m.net.mute(m.guests[0]);
+  m.devs[0].use();
+  m.host.leave();
+  await tick(2900);
+  assert.ok(savedHostGame(), 'a partida não se perde');
+  m.guests[0].leave();
+});
+
+test('sala falsa no endereço seguinte não recebe tokens nem derruba a verdadeira', async () => {
+  const { net, ts, host, guests: [beto, caio] } = await table();
+  const got = [];
+  net.listeners.set(`${PEER_PREFIX}${host.code}-1`, (c) => {
+    c.onMessage((m) => { got.push(m); if (m.t === 'who') c.send({ t: 'here', epoch: 1, seq: 1e9, gid: 'x', n: 'abc', h: 'f'.repeat(64) }); });
+  });
+  let moved = false;
+  host.on('moved', () => { moved = true; });
+  ts[0].cut();
+  await tick(1500);
+  ts[0].back();
+  await until(() => beto.status === 'online' && caio.status === 'online', 'todos de volta à sala de verdade');
+  await tick(300);
+  assert.equal(moved, false);
+  assert.ok(got.length > 0 && got.every((m) => m.t === 'who' && !('token' in m)), JSON.stringify(got));
+  [beto, caio].forEach((x) => x.leave());
+  host.leave({ closeRoom: true });
 });

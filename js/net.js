@@ -22,8 +22,9 @@ const STORE_GUEST = 'conquista-americas:guest';
 const SAVE_MAX_AGE = 24 * 60 * 60 * 1000;
 const RECONNECT_WINDOW_MS = 5 * 60_000;
 // Dono da sala sumido no meio da partida: depois disto o 1º reserva pode assumir (o 2º espera o dobro).
-const TAKEOVER_MS = 45_000;
-const CHECK_MOVED_MS = 20_000; // de quanto em quanto tempo o dono sem ninguém confere se a sala mudou de mãos
+const TAKEOVER_MS = 30_000; // contados depois dos 15 s de silêncio que derrubam a conexão
+const CHECK_MOVED_MS = 20_000; // com alguém fora, o dono confere se existe outra sala desta partida (intervalo dobra até 2 min)
+const HANDOVER_MS = 2500; // espera pela confirmação de quem recebe a sala
 const RESERVES = 2; // convidados que guardam uma cópia da partida
 // Limites do anfitrião contra convidados com defeito ou mal-intencionados.
 const DEFAULT_LIMITS = {
@@ -88,18 +89,18 @@ export function randomCode() {
 const roomId = (code, epoch) => PEER_PREFIX + code + (epoch ? `-${epoch}` : '');
 const validEpoch = (n) => Number.isInteger(n) && n >= 0 && n < 1000;
 
-// Procura a sala em vários endereços ao mesmo tempo; fica o primeiro que responder.
-function connectAny(t, ids) {
-  if (ids.length === 1) return t.connect(ids[0]);
+// Primeira promessa que der certo; as que derem certo depois são descartadas. Sem nenhuma, o erro
+// que mais explica ('sala não encontrada').
+function firstOf(list, discard) {
   return new Promise((resolve, reject) => {
-    let left = ids.length;
+    let left = list.length;
     let done = false;
     let err = null;
-    for (const id of ids) {
-      t.connect(id).then((c) => {
-        if (done) { c.close(); return; }
+    for (const p of list) {
+      p.then((v) => {
+        if (done) { discard(v); return; }
         done = true;
-        resolve(c);
+        resolve(v);
       }, (e) => {
         left -= 1;
         if (!err || e.code === 'peer-unavailable') err = e;
@@ -107,6 +108,47 @@ function connectAny(t, ids) {
       });
     }
   });
+}
+
+// Endereços a procurar na tentativa n: o atual e, aos poucos, os das próximas trocas de dono.
+// O próximo par entra tentativa sim, tentativa não; os mais distantes se revezam nas outras.
+const lookAhead = (epoch, n) => (n === 0 ? [epoch] : [[1, 2], [3, 4], [1, 2], [5, 6], [1, 2], [7, 8]][(n - 1) % 6].map((k) => epoch + k));
+
+// ---------- prova de identidade ----------
+// O token de um lugar nunca viaja depois da primeira entrada: os dois lados provam que o conhecem.
+// Assim ninguém se passa pela sala para recolher tokens, nem por outro jogador.
+const canProve = () => !!(globalThis.crypto && globalThis.crypto.subtle);
+async function proof(token, role, a, b) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([token, role, a, b]))));
+  return [...h].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+// Pergunta quem está do outro lado: { epoch, seq, gid, proven, sig } ou null se não responder.
+function greet(c, pid, token, ms = 6000) {
+  return new Promise((resolve) => {
+    const n = randomToken();
+    const timer = setTimeout(() => resolve(null), ms);
+    c.onClose(() => { clearTimeout(timer); resolve(null); });
+    c.onMessage(async (m) => {
+      if (!isPlainObject(m) || m.t !== 'here' || !validEpoch(m.epoch)) return;
+      clearTimeout(timer);
+      const proven = typeof m.h === 'string' && typeof m.n === 'string' && m.h === await proof(token, 'sala', n, m.n);
+      resolve({ epoch: m.epoch, seq: Number.isInteger(m.seq) ? m.seq : -1, gid: m.gid, proven, sig: proven ? await proof(token, 'lugar', n, m.n) : null });
+    });
+    c.send({ t: 'who', pid, n });
+  });
+}
+
+// Só confere se a sala (verdadeira) responde num endereço.
+async function probe(t, code, epoch, pid, token, ms) {
+  if (epoch < 0 || !canProve()) return null;
+  const look = (async () => {
+    const c = await t.connect(roomId(code, epoch));
+    const g = await greet(c, pid, token);
+    c.close();
+    return g && g.proven ? g : null;
+  })().catch(() => null);
+  return ms ? Promise.race([look, sleep(ms).then(() => null)]) : look;
 }
 
 export function normalizeCode(code) {
@@ -612,6 +654,8 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   let nextId = 2;
   let me = 'p1';
   let epoch = 0;
+  let gid = null; // identidade da partida em andamento
+  let company = !takeover; // alguém já entrou desde que este aparelho assumiu?
   let runner = null;
   const conns = new Set(); // { conn, pid, lastSeen }
   let session = null;
@@ -632,6 +676,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     if (validLimit(saved.turnLimit)) turnLimit = saved.turnLimit;
     if (typeof saved.me === 'string') me = saved.me;
     if (validEpoch(saved.epoch)) epoch = saved.epoch;
+    if (typeof saved.gid === 'string') gid = saved.gid;
     players.forEach((p) => {
       if (p.isBot) return;
       p.online = p.id === me;
@@ -669,7 +714,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     host: me,
   });
 
-  const snapshot = () => ({ v: STATE_VERSION, code, epoch, me, players, mode, mapId, turnLimit, nextId, full: runner ? runner.full : null });
+  const snapshot = () => ({ v: STATE_VERSION, code, epoch, gid, me, players, mode, mapId, turnLimit, nextId, full: runner ? runner.full : null });
 
   function save() {
     if (closing) return;
@@ -679,6 +724,12 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   // Quem pode assumir se este aparelho sumir: os primeiros convidados conectados, na ordem da sala.
   const reserves = () => players.filter((p) => p.id !== me && !p.isBot)
     .map((p) => [...conns].find((c) => c.pid === p.id)).filter(Boolean).slice(0, RESERVES);
+
+  // Quem herda se o dono sair agora: de preferência quem deu sinal há pouco.
+  const heirsNow = () => {
+    const fresh = (c) => (Date.now() - c.lastSeen < PING_MS * 2 ? 0 : 1);
+    return reserves().sort((a, b) => fresh(a) - fresh(b));
+  };
 
   function sendBackup() {
     if (!playing()) return;
@@ -705,6 +756,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   // ---- conversa ----
   const chat = [];
   let chatSeq = 0;
+  const chatKey = randomToken().slice(0, 8); // recarregar a página não pode repetir ids
   const chatTimes = new Map(); // jogador -> horários das últimas mensagens
 
   function say(pid, msg) {
@@ -716,7 +768,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     if (recent.length >= CHAT_BURST) throw new Error('Calma: muitas mensagens seguidas. Espere alguns segundos.');
     chatTimes.set(pid, [...recent, now]);
     chatSeq += 1;
-    const item = { id: `${epoch}-${chatSeq}`, who: pid, ...(text ? { text } : { react }) };
+    const item = { id: `${chatKey}-${chatSeq}`, who: pid, ...(text ? { text } : { react }) };
     chat.push(item);
     if (chat.length > CHAT_KEEP) chat.shift();
     for (const c of conns) if (c.pid) c.conn.send({ t: 'chat', items: [item] });
@@ -724,33 +776,37 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     return true;
   }
 
-  // ---- a sala mudou de mãos enquanto este aparelho estava fora? ----
+  // ---- existe outra sala desta mesma partida? ----
+  // Acontece quando alguém assume enquanto este aparelho estava fora. Vale a partida mais adiantada;
+  // empatadas, a do dono mais novo. A outra sala faz a mesma conta, então uma das duas sempre cede.
   let checking = false;
   let lastCheck = Date.now();
+  let checks = 0;
+  const seqNow = () => (runner ? runner.full.seq : 0);
   async function checkMoved() {
     if (checking || closing || !playing()) return;
     checking = true;
+    const { token } = players.find((x) => x.id === me);
+    const at = [epoch - 1, ...lookAhead(epoch, 1 + checks)];
+    checks += 1;
+    const found = (await Promise.all(at.map((k) => probe(t, code, k, me, token)))).filter(Boolean)
+      .filter((g) => (g.gid === gid ? g.seq > seqNow() || (g.seq === seqNow() && g.epoch > epoch) : g.epoch > epoch))
+      .sort((a, b) => b.seq - a.seq || b.epoch - a.epoch);
     lastCheck = Date.now();
-    try {
-      const c = await connectAny(t, [roomId(code, epoch + 1), roomId(code, epoch + 2)]);
-      const now = await new Promise((resolve) => {
-        const timer = setTimeout(() => resolve(null), 6000);
-        c.onMessage((m) => { if (isPlainObject(m) && m.t === 'here' && validEpoch(m.epoch)) { clearTimeout(timer); resolve(m.epoch); } });
-        c.onClose(() => { clearTimeout(timer); resolve(null); });
-        c.send({ t: 'who' });
-      });
-      c.close();
-      if (now != null && now > epoch && !closing) stepDown(now);
-    } catch { /* ninguém assumiu */ }
     checking = false;
+    if (found.length && !closing && playing()) stepDown(found[0].epoch);
   }
 
   // Para tudo neste aparelho sem fechar a sala para os outros.
-  function shutDown(lastWords) {
+  function halt() {
     closing = true;
     clearInterval(heartbeat);
     presence.forEach(([o, n]) => o.removeEventListener(n, onPresence));
     if (runner) runner.stop();
+  }
+
+  function shutDown(lastWords) {
+    halt();
     const list = [...conns];
     conns.clear();
     for (const c of list) { const m = lastWords(c); if (m) c.conn.send(m); }
@@ -764,8 +820,35 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   // O lugar deste aparelho passa a ser o de um convidado, com o mesmo token.
   function keepSeat(at) {
     const p = players.find((x) => x.id === me);
-    store.set(STORE_GUEST, { code, name: p.name, token: p.token, epoch: at });
+    store.set(STORE_GUEST, { code, name: p.name, pid: me, token: p.token, epoch: at });
     return p.name;
+  }
+
+  // Entrega a sala a um reserva que confirme o recebimento. Sem confirmação de ninguém, a partida
+  // continua salva neste aparelho e dá para reabri-la pela tela inicial.
+  async function handOver() {
+    const p = players.find((x) => x.id === me);
+    p.online = false;
+    p.offlineSince = Date.now();
+    const pack = { ...packBackup(snapshot(), 0), t: 'inherit' };
+    const heirs = heirsNow();
+    halt();
+    p.online = true; // se ninguém confirmar, a partida salva volta com o dono no lugar
+    p.offlineSince = null;
+    let heir = null;
+    for (const c of heirs) {
+      const ok = new Promise((resolve) => {
+        c.conn.onMessage((m) => { if (isPlainObject(m) && m.t === 'got') resolve(true); });
+        c.conn.onClose(() => resolve(false));
+        setTimeout(() => resolve(false), HANDOVER_MS);
+      });
+      c.conn.send(pack);
+      if (await ok) { heir = c; break; }
+    }
+    if (heir) keepSeat(epoch + 1);
+    const resume = heir ? null : store.get(STORE_HOST);
+    shutDown((c) => (heir && c !== heir ? { t: 'moved', epoch: epoch + 1 } : null));
+    if (resume) store.set(STORE_HOST, resume);
   }
 
   function stepDown(newEpoch) {
@@ -824,7 +907,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       entry.lastSeen = now;
       if (!isPlainObject(msg)) return;
       if (msg.t === 'ping') conn.send({ t: 'pong' });
-      else if (msg.t === 'who') conn.send({ t: 'here', epoch });
+      else if (msg.t === 'who') onWho(entry, msg);
       else if (msg.t === 'hello') onHello(entry, msg);
       else if (msg.t === 'chat') onChat(entry, msg);
       else if (msg.t === 'act') onAct(entry, msg.action);
@@ -847,10 +930,27 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     entry.conn.close();
   }
 
+  // Quem pergunta diz qual é o seu lugar; a resposta prova que esta sala conhece o token dele.
+  async function onWho(entry, msg) {
+    if (entry.asked || typeof msg.n !== 'string' || msg.n.length > 100 || !canProve()) return;
+    entry.asked = true;
+    const n = randomToken();
+    const p = players.find((x) => x.id === msg.pid && !x.isBot && x.token);
+    if (p) entry.claim = { pid: p.id, sig: await proof(p.token, 'lugar', msg.n, n) };
+    const h = p ? await proof(p.token, 'sala', msg.n, n) : null;
+    entry.conn.send({ t: 'here', epoch, seq: seqNow(), gid, n, h });
+  }
+
   function onHello(entry, msg) {
     if (entry.pid) return; // um hello por conexão (evita jogadores fantasmas)
-    const token = typeof msg.token === 'string' && msg.token.length >= 8 ? msg.token : null;
-    let p = token && players.find((x) => x.token === token);
+    const token = typeof msg.token === 'string' && msg.token.length >= 8 && msg.token.length <= 100 ? msg.token : null;
+    const claimed = entry.claim && typeof msg.sig === 'string' && msg.sig === entry.claim.sig ? entry.claim.pid : null;
+    let p = claimed ? players.find((x) => x.id === claimed && !x.isBot) : token && players.find((x) => x.token === token);
+    if (!p && !token) {
+      entry.conn.send({ t: 'err', msg: 'Seu lugar nesta sala não está mais disponível.' });
+      setTimeout(() => entry.conn.close(), 300);
+      return;
+    }
     if (p && p.id === me) { // o próprio dono, em outra aba
       entry.conn.send({ t: 'err', msg: 'Você já está nesta sala como anfitrião, em outra aba ou aparelho.' });
       setTimeout(() => entry.conn.close(), 300);
@@ -880,6 +980,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     p.offlineSince = null;
     p.gone = false;
     entry.pid = p.id;
+    company = true;
     entry.conn.send({ t: 'welcome', playerId: p.id, epoch });
     if (chat.length) entry.conn.send({ t: 'chat', items: chat.slice(-20), old: true });
     broadcastLobby();
@@ -909,9 +1010,9 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       if (now - c.lastSeen > SILENCE_MS) c.conn.close();
       else c.conn.send({ t: 'ping' });
     }
-    // Todos os convidados sumiram: talvez quem caiu tenha sido este aparelho.
-    if (playing() && now - lastCheck > checkMovedMs && players.some((p) => p.id !== me && !p.isBot)
-      && ![...conns].some((c) => c.pid)) checkMoved();
+    // Alguém está fora: talvez quem tenha caído seja este aparelho, e já exista outra sala.
+    if (playing() && now - lastCheck > Math.min(checkMovedMs * 2 ** Math.min(checks, 3), 120_000)
+      && players.some((p) => p.id !== me && !p.isBot && !p.online)) checkMoved();
   }, Math.min(PING_MS, checkMovedMs));
   if (heartbeat.unref) heartbeat.unref();
 
@@ -924,7 +1025,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     const away = awayAt == null ? 0 : Date.now() - awayAt;
     awayAt = null;
     if (!closing && listener && listener.wake && (away > 2000 || (e && (e.type === 'online' || e.persisted)))) listener.wake();
-    if (away > TAKEOVER_MS / 2) checkMoved();
+    if (away > TAKEOVER_MS / 2) { checks = 0; checkMoved(); }
   };
   const presence = [[globalThis.document, 'visibilitychange'], [globalThis, 'pageshow'], [globalThis, 'online']]
     .filter(([o]) => o && typeof o.addEventListener === 'function');
@@ -979,7 +1080,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     react: hostOnly((react) => say(me, { react })),
     // Nome de quem fica com a sala se o anfitrião sair agora (null: a sala fecha).
     get heir() {
-      const c = !closing && playing() ? reserves()[0] : null;
+      const c = !closing && playing() ? heirsNow()[0] : null;
       return c ? players.find((p) => p.id === c.pid).name : null;
     },
     addBot: hostOnly(() => {
@@ -1030,6 +1131,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       const staying = players.filter((x) => !x.gone);
       if (staying.length >= 2) players = staying;
       else for (const x of players) if (x.gone) Object.assign(x, { isBot: true, token: null, online: true, offlineSince: null, gone: false });
+      gid = randomToken();
       startRunner(createGame({
         players: players.map(({ id, name: n, isBot }) => ({ id, name: n, isBot })),
         mode,
@@ -1056,15 +1158,12 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     // quem saiu fica guardado. Sem ninguém (ou com closeRoom), a sala fecha para todos.
     leave({ closeRoom = false } = {}) {
       if (closing) return;
-      const next = !closeRoom && playing() ? reserves()[0] : null;
-      if (next) {
-        keepSeat(epoch + 1);
-        const p = players.find((x) => x.id === me);
-        p.online = false;
-        p.offlineSince = Date.now();
-        const b = packBackup(snapshot(), 0);
-        shutDown((c) => (c === next ? { ...b, t: 'inherit' } : { t: 'moved', epoch: epoch + 1 }));
-      } else shutDown(() => ({ t: 'kick', reason: 'closed', msg: 'O anfitrião fechou a sala.' }));
+      if (!closeRoom && playing() && reserves().length) handOver();
+      else {
+        shutDown(() => ({ t: 'kick', reason: 'closed', msg: 'O anfitrião fechou a sala.' }));
+        // Assumiu e ninguém apareceu: a sala de antes pode ter voltado; o lugar nela continua guardado.
+        if (!company) keepSeat(epoch - 1);
+      }
       setStatus('offline');
     },
   };
@@ -1082,7 +1181,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
 
 // ---------- convidado ----------
 
-export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = RECONNECT_WINDOW_MS, waitMs = 0, onWaiting = () => {}, cancelled = () => false, takeoverMs = TAKEOVER_MS, hostOptions = {} } = {}) {
+export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = RECONNECT_WINDOW_MS, waitMs = 0, onWaiting = () => {}, cancelled = () => false, takeoverMs = TAKEOVER_MS, probeMs = 5000, hostOptions = {} } = {}) {
   const code = normalizeCode(rawCode);
   if (!code) throw new Error('Código inválido. São 5 letras.');
   const t = transport || createRoomTransport();
@@ -1090,7 +1189,8 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
 
   const savedGuest = store.get(STORE_GUEST);
   const hadSeat = !!(savedGuest && savedGuest.code === code && savedGuest.token);
-  const token = savedGuest && savedGuest.code === code && savedGuest.token ? savedGuest.token : randomToken();
+  let token = hadSeat ? savedGuest.token : randomToken();
+  let seat = hadSeat && typeof savedGuest.pid === 'string' ? savedGuest.pid : null; // lugar já conquistado nesta sala
   const myName = cleanName(name, savedGuest && savedGuest.name) || 'Jogador';
   // O token só é gravado depois do 'welcome' (não apaga o lugar guardado de outra sala
   // por causa de uma tentativa que falhou) e é apagado no fim da partida ou se removido.
@@ -1099,7 +1199,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   const remember = () => {
     if (remembered) return;
     remembered = true;
-    store.set(STORE_GUEST, { code, name: myName, token, epoch });
+    store.set(STORE_GUEST, { code, name: myName, pid: seat, token, epoch });
   };
   const forget = () => {
     remembered = false;
@@ -1113,7 +1213,9 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   let reconnecting = false;
   let kicked = false;
   let backup = null; // { rank, data }: cópia da partida, se este aparelho for reserva
-  let lostAt = null; // desde quando o dono da sala não responde
+  let lostAt = null; // desde quando o dono da sala não responde (com este aparelho acordado)
+  let misses = 0; // buscas completas, desde então, em que a sala não estava lá
+  let inherited = false; // o dono entregou a sala a este aparelho
   let taking = false; // assumindo a sala agora
   const messages = [];
 
@@ -1189,7 +1291,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
 
   function updateTakeover() {
     const can = !left && !kicked && !taking && !conn && lostAt != null && backupFresh()
-      && Date.now() - lostAt >= takeoverMs * (backup.rank + 1);
+      && (inherited || (misses >= 2 && Date.now() - lostAt >= takeoverMs * (backup.rank + 1)));
     if (can === session.canTakeOver) return;
     session.canTakeOver = can;
     ev.emit('takeover', can);
@@ -1203,9 +1305,17 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     const { data } = backup;
     let host;
     try {
+      // Última conferência: se a sala respondeu, é só voltar para ela.
+      if (!inherited && seat) {
+        const alive = await Promise.all([epoch, epoch + 1].map((k) => probe(t, code, k, seat, token, probeMs)));
+        if (left) throw new Error('Você saiu da sala.');
+        if (alive.some(Boolean)) throw new Error('A sala voltou. Reconectando…');
+      }
       host = await createHost({ ...hostOptions, transport: t, resume: false, takeover: { ...structuredClone(data), code, epoch: epoch + 1, me: session.me } });
     } catch (e) {
       taking = false;
+      inherited = false;
+      misses = 0;
       lostAt = Date.now(); // dá tempo de achar quem assumiu antes de oferecer de novo
       if (!left) reconnectLoop();
       throw e;
@@ -1222,8 +1332,23 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   }
 
   // Conecta e faz o "hello"; resolve quando chega o welcome.
-  async function connectOnce(ahead = 0) {
-    const c = await connectAny(t, Array.from({ length: ahead + 1 }, (_, i) => roomId(code, epoch + i)));
+  // Bate num endereço. Com lugar guardado, só se apresenta a uma sala que prove conhecer o token.
+  async function knock(k) {
+    const c = await t.connect(roomId(code, k));
+    if (!seat || !canProve()) return { c, hello: { t: 'hello', name: myName, token } };
+    const g = await greet(c, seat, token);
+    if (g && g.proven) return { c, hello: { t: 'hello', name: myName, sig: g.sig } };
+    if (g && k === epoch) { // a sala é esta, mas o lugar não é mais meu: entra como gente nova, se couber
+      const fresh = randomToken();
+      return { c, fresh, hello: { t: 'hello', name: myName, token: fresh } };
+    }
+    c.close();
+    throw new Error('A sala não respondeu.');
+  }
+
+  // `n`: número da tentativa; a partir da segunda procura também nos endereços das trocas de dono.
+  async function connectOnce(n = 0) {
+    const { c, hello, fresh } = await firstOf([...new Set([epoch, ...lookAhead(epoch, n)])].map(knock), (x) => x.c.close());
     if (cancelled()) { c.close(); throw new Error('Entrada cancelada.'); } // nem se apresenta: não mexe no lugar guardado
     return new Promise((resolve, reject) => {
       let welcomed = false;
@@ -1247,33 +1372,31 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
             return;
           }
           if (validEpoch(msg.epoch) && msg.epoch !== epoch) { epoch = msg.epoch; remembered = false; }
+          if (fresh) { token = fresh; remembered = false; }
+          if (seat !== msg.playerId) { seat = msg.playerId; remembered = false; }
           session.me = msg.playerId;
           remember();
           resolve(c);
-        } else if (msg.t === 'moved' && !welcomed) {
-          follow(msg.epoch);
-          c.close();
-        } else if ((msg.t === 'err' || msg.t === 'kick') && !welcomed) {
+        } else if (msg.t === 'moved' && !welcomed) c.close();
+        else if ((msg.t === 'err' || msg.t === 'kick') && !welcomed) {
           clearTimeout(timer);
           const e = new Error(msg.msg);
           e.fatal = true;
           reject(e);
           c.close();
-        } else {
-          onMessage(c, msg);
-        }
+        } else if (welcomed) onMessage(c, msg);
       });
       c.onClose(() => {
         clearTimeout(timer);
         if (!welcomed) reject(new Error('A conexão caiu antes de entrar na sala.'));
-        else if (conn === c) { conn = null; if (!left && !kicked) { lostAt = lastMsg; reconnectLoop(); } }
+        else if (conn === c) { conn = null; if (!left && !kicked) { lostAt = Date.now(); misses = 0; reconnectLoop(); } }
       });
-      c.send({ t: 'hello', name: myName, token });
+      c.send(hello);
     });
   }
 
   function follow(to) {
-    if (!validEpoch(to) || to <= epoch) return;
+    if (!validEpoch(to) || to === epoch) return;
     epoch = to;
     remembered = false;
     if (session.me && !left && !kicked) remember();
@@ -1300,10 +1423,12 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     else if (msg.t === 'moved') { follow(msg.epoch); c.close(); }
     else if (msg.t === 'inherit') { // o dono saiu e deixou a sala com este aparelho
       if (!usableBackup(msg.data)) return;
+      c.send({ t: 'got' });
       backup = { rank: 0, data: msg.data };
+      inherited = true;
       const from = (session.lobby.players.find((p) => p.id === session.lobby.host) || {}).name || 'O anfitrião';
       conn = null;
-      lostAt = Date.now() - takeoverMs;
+      lostAt = Date.now();
       setStatus('reconectando');
       ev.emit('inherit', { from });
     }
@@ -1323,6 +1448,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
       // Removido, sala fechada ou substituído por outra aba: não tenta reconectar.
       // Trocado por outra aba: o token continua valendo para a aba nova.
       kicked = true;
+      backup = null;
       if (msg.reason !== 'replaced') forget();
       ev.emit('error', msg.msg);
       setStatus('offline');
@@ -1337,14 +1463,16 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     const started = Date.now();
     let wait = 1000;
     let tries = 0;
-    while (!left && !taking && Date.now() - started < reconnectWindowMs) {
+    // Enquanto houver a oferta de assumir, continua procurando: o dono pode voltar.
+    while (!left && !taking && !kicked && (session.canTakeOver || Date.now() - started < reconnectWindowMs)) {
       try {
         // Também procura a sala no endereço seguinte, caso outra pessoa tenha assumido.
-        const c = await connectOnce(tries === 0 ? 0 : tries % 3 ? 1 : 2);
+        const c = await connectOnce(tries);
         tries += 1;
         if (left || taking) { c.close(); break; }
         conn = c;
         lostAt = null;
+        misses = 0;
         reconnecting = false;
         updateTakeover();
         setStatus('online');
@@ -1352,6 +1480,8 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
       } catch (e) {
         tries += 1;
         if (taking) break;
+        if (e.code === 'peer-unavailable') misses += 1;
+        if (e.fatal) { backup = null; lostAt = null; updateTakeover(); } // recusado: a sala está no ar
         if (e.fatal) { ev.emit('error', e.message); break; }
         await sleep(Math.min(wait, Math.max(0, reconnectWindowMs - (Date.now() - started))));
         wait = Math.min(wait * 2, 8000);
@@ -1369,7 +1499,15 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     if (conn && Date.now() - lastMsg > SILENCE_MS) conn.close();
   }, PING_MS);
   if (watchdog.unref) watchdog.unref();
-  const lostTimer = setInterval(updateTakeover, Math.min(1000, Math.max(20, takeoverMs / 4)));
+  // Só conta o tempo com este aparelho acordado: se o temporizador ficou parado, quem dormiu foi ele.
+  let lastTick = Date.now();
+  const asleep = () => { if (lostAt != null && !inherited) { lostAt = Date.now(); misses = 0; } };
+  const lostTimer = setInterval(() => {
+    const now = Date.now();
+    if (now - lastTick > 5000) asleep();
+    lastTick = now;
+    updateTakeover();
+  }, Math.min(1000, Math.max(20, takeoverMs / 4)));
   if (lostTimer.unref) lostTimer.unref();
 
   // Safari volta do segundo plano (visibilitychange/pageshow) ou a rede volta ('online'):
@@ -1378,7 +1516,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     if (left || kicked) return;
     const doc = globalThis.document;
     if (doc && doc.visibilityState === 'hidden') return;
-    if (!conn) reconnectLoop();
+    if (!conn) { asleep(); updateTakeover(); reconnectLoop(); }
     else if (Date.now() - lastMsg > PING_MS * 2) conn.close();
   }
   const doc = globalThis.document;
@@ -1394,7 +1532,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
     // A sala pode estar fora por um instante (anfitrião no WhatsApp mandando o convite): insiste.
     const started = Date.now();
     for (let n = 0; ; n++) {
-      try { conn = await connectOnce(n ? 2 : 0); break; } catch (e) {
+      try { conn = await connectOnce(n); break; } catch (e) {
         if (e.fatal || cancelled() || Date.now() - started > waitMs) throw e;
         onWaiting(e);
         await sleep(1500);

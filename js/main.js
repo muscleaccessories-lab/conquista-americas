@@ -94,6 +94,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
   let unread = 0;
   let talkTab = 'chat';
   let talk = null; // folha da conversa aberta
+  let openTab = () => 'chat'; // aba à mostra nela
 
   // O áudio do iPhone só é liberado dentro de um gesto.
   for (const evt of ['pointerdown', 'touchend', 'click']) document.addEventListener(evt, () => sound.unlock(), { capture: true, passive: true });
@@ -234,7 +235,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       // createHost({ resume: true }) reabre a sala salva com o mesmo código e partida.
       const s = r.isHost
         ? await net.createHost({ name: r.name || name, resume: true })
-        : await net.joinRoom(r.code, { name: r.name || name, waitMs: 15_000 });
+        : await net.joinRoom(r.code, { name: r.name || name, waitMs: 40_000 });
       enterOnline(s, r.name || name);
     } catch (e) {
       // Só esquece a sala se o anfitrião recusou de vez. Falha de rede mantém o lugar e a partida salvos.
@@ -333,6 +334,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
   async function takeOver(s, done) {
     ui.closeSheet();
     if (game) game.setTakeover(null);
+    ui.toast('Conferindo a sala…', 'info', 4000);
     try {
       const host = await s.takeOver();
       if (session !== s) { host.leave(); return; }
@@ -744,7 +746,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       talk: canTalk(),
       onCards: openCards,
       onMission: openMission,
-      onLog: openLog,
+      onLog: () => openLog(),
       onMenu: openMenu,
       onPlaceCount: (n) => setPlaceCount(sel.last, n),
       onPlace: confirmPlace,
@@ -1254,7 +1256,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     const view = { ...person(m.who), text: m.text, react: m.react };
     if (talk && ui.sheetIsOpen('sheet-talk')) {
       talk.add(view);
-      if (talkTab === 'chat') return;
+      if (openTab() === 'chat') return;
     }
     if (view.mine) return;
     unread += 1;
@@ -1262,7 +1264,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     if (!old && !ui.sheetIsOpen()) ui.chatToast(view);
   }
 
-  function openLog() {
+  function openLog(first) {
     const st = shown;
     if (!st) return;
     const blocks = logByTurn(st.log).map((b) => ({
@@ -1273,16 +1275,20 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     if (!canTalk()) { openSheet(ui.logSheet({ blocks })); return; }
     const read = () => { unread = 0; if (game) game.setUnread(0); };
     ui.clearToasts();
-    if (talkTab === 'chat') read();
+    // Mensagem nova abre na conversa; vindo do resumo, no histórico, sem mudar a aba de costume.
+    if (unread && first !== 'log') talkTab = 'chat';
+    let tab = first === 'log' ? 'log' : talkTab;
+    openTab = () => tab;
+    if (tab === 'chat') read();
     talk = ui.talkSheet({
-      tab: talkTab,
+      tab,
       messages: (session.messages || []).map((m) => ({ ...person(m.who), text: m.text, react: m.react })),
       blocks,
       reactions: net.REACTIONS || [],
       maxLength: net.CHAT_MAX || 140,
       onSend: (t) => act(() => session.chat(t)),
       onReact: (x) => { act(() => session.react(x)); },
-      onTab: (t) => { talkTab = t; if (t === 'chat') read(); },
+      onTab: (t) => { tab = t; talkTab = t; if (t === 'chat') read(); },
     });
     openSheet({ ...talk, onClose: () => { talk = null; } });
   }
@@ -1299,7 +1305,9 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
   function trackWait(before, st) {
     if (!before) return;
     const was = curPlayer(before);
-    if (was && was.id !== curPlayer(st).id && !was.isBot) leftAt[was.id] = st;
+    // Aparelho dormiu do meio da vez até a vez seguinte: compara com o último estado visto.
+    if (was && !was.isBot && was.id !== curPlayer(st).id) leftAt[was.id] = st;
+    else if (was && !was.isBot && st.turn.round > before.turn.round) leftAt[was.id] = before;
     if (game && game.recapVisible && !(canAct(st) && st.turn.phase === 'reinforce')) game.hideRecap();
   }
 
@@ -1310,7 +1318,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     if (recapKey === key) return;
     recapKey = key;
     const lines = recap(leftAt[me], st, me, mapInfo).map((l) => ({ ...l, color: playerColor(st, l.who) }));
-    if (lines.length) game.showRecap({ lines, onAll: () => { game.hideRecap(); talkTab = 'log'; openLog(); } });
+    if (lines.length) game.showRecap({ lines, onAll: () => { game.hideRecap(); openLog('log'); } });
   }
 
   function openMenu() {
