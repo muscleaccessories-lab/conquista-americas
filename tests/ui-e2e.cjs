@@ -287,7 +287,7 @@ async function hostFlow(browser, base, dev, tag) {
   await shot(page, `${tag}-16-objetivo`);
   await page.keyboard.press('Escape');
   await page.click('#btn-log');
-  await page.waitForSelector('.sheet-log');
+  await page.waitForSelector('.sheet-talk');
   await shot(page, `${tag}-17-historico`);
   await page.keyboard.press('Escape');
   await page.click('#btn-menu');

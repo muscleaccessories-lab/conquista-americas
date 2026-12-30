@@ -13,6 +13,7 @@ function emitter() {
   };
 }
 
+export { REACTIONS, CHAT_MAX } from '../../js/net.js';
 export const __debug = { current: null };
 
 // players: [{id,name,isBot,online}], autoIds: ids humanos remotos que jogam sozinhos
@@ -65,8 +66,31 @@ function makeSession({ code, isHost, me, players, mode, mapId = 'americas', turn
       return true;
     },
     skipOffline() { ev.emit('error', 'Ninguém está offline há mais de 60 s.'); return false; },
-    leave() { clearTimeout(timer); full = null; },
+    leave() { clearTimeout(timer); full = null; session.__left = true; },
+    messages: [],
+    heir: null,
+    chat(text) { return session.__say(me, { text }); },
+    react(react) { return session.__say(me, { react }); },
+    __say(who, m) {
+      const item = { id: `0-${session.messages.length + 1}`, who, ...m };
+      session.messages.push(item);
+      ev.emit('chat', item);
+      return true;
+    },
   };
+  if (local) { delete session.chat; delete session.react; }
+  // convidado: assumir a sala no lugar do dono
+  if (!isHost && !local) {
+    session.canTakeOver = false;
+    session.takeOver = async () => {
+      const lobby = session.lobby;
+      const next = makeSession({ code, isHost: true, me, players: lobby.players, mode: lobby.mode, mapId: lobby.mapId, turnLimit: lobby.turnLimit, autoIds });
+      next.lobby = { ...lobby, host: me };
+      next.__adopt(full);
+      clearTimeout(timer);
+      return next;
+    };
+  }
   // convidado: reconectar depois de ficar offline
   if (!isHost && !local) {
     session.reconnect = () => {
@@ -103,6 +127,7 @@ function makeSession({ code, isHost, me, players, mode, mapId = 'americas', turn
   }
   // utilidades de teste
   session.__full = () => full;
+  session.__adopt = (f) => { full = f; push([]); };
   session.__patch = (fn) => { fn(full); full.seq += 1; push([]); };
   session.__push = (events) => push(events);
   session.__emit = (...a) => ev.emit(...a);

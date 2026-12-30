@@ -12,6 +12,7 @@ import { MAPS, getMap } from './maps/index.js';
 import { regionInk } from './regions.js';
 import { createFx, confetti, reducedMotion } from './fx.js';
 import { createSound } from './sound.js';
+import { recap, logByTurn } from './recap.js';
 
 const K_NAME = 'conquista.nome';
 const K_LAST = 'conquista.ultimaSala';
@@ -86,6 +87,13 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
   let placeKey = null;
   let rollStale = false; // o jogador mudou a escolha depois da última rolagem
   let lastErr = { msg: null, at: 0 };
+  // Resumo da espera: o mapa como ficou no fim da última vez de cada pessoa deste aparelho.
+  let leftAt = {};
+  let recapKey = null; // vez em que o resumo já foi mostrado
+  // Conversa da sala
+  let unread = 0;
+  let talkTab = 'chat';
+  let talk = null; // folha da conversa aberta
 
   // O áudio do iPhone só é liberado dentro de um gesto.
   for (const evt of ['pointerdown', 'touchend', 'click']) document.addEventListener(evt, () => sound.unlock(), { capture: true, passive: true });
@@ -256,10 +264,13 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     placeQ = [];
     placeSeq = null;
     placeKey = null;
+    leftAt = {};
+    recapKey = null;
   }
 
   function resetGameState() {
     resetPlayState();
+    unread = 0;
     queued = 0;
     chain = Promise.resolve();
   }
@@ -301,6 +312,12 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       if (waiting) redraw();
       if (screen === 'lobby') updateLobby();
     });
+    s.on('chat', (m, old) => { if (session === s) onChat(m, old); });
+    // O dono da sala sumiu (faixa com o botão) ou saiu e deixou a sala com este aparelho.
+    s.on('takeover', (can) => { if (session === s && game) game.setTakeover(can ? hostName(s) : null); });
+    s.on('inherit', ({ from }) => { if (session === s) takeOver(s, `${from} saiu. A partida continua, agora no seu aparelho: deixe o jogo aberto na tela.`); });
+    // Este aparelho era o dono, ficou fora e outra pessoa assumiu: volta para a sala como convidado.
+    s.on('moved', ({ code, name: n }) => { if (session === s) rejoin(code, n); });
     // Removido pelo anfitrião, sala fechada ou aberta em outra aba: volta ao início.
     s.on('kicked', (info) => {
       if (session !== s) return;
@@ -309,6 +326,63 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       showHome();
       ui.toast(errMsg(info && info.msg, 'Você saiu da sala.'), 'error', 4200);
     });
+  }
+
+  const hostName = (s) => (s.lobby?.players || []).find((p) => p.id === s.lobby.host)?.name || 'O anfitrião';
+
+  async function takeOver(s, done) {
+    ui.closeSheet();
+    if (game) game.setTakeover(null);
+    try {
+      const host = await s.takeOver();
+      if (session !== s) { host.leave(); return; }
+      swapSession(host, s.__name || name);
+      ui.toast(done, 'event', 6000);
+    } catch (e) {
+      if (session === s) ui.toast(errMsg(e, 'Não foi possível assumir a sala agora.'), 'error', 4200);
+    }
+  }
+
+  function askTakeOver() {
+    const s = session;
+    if (!s || !s.canTakeOver) return;
+    const who = hostName(s);
+    openSheet(ui.confirmSheet({
+      title: 'Assumir a sala?',
+      text: `${who} cuidava da sala e está sem conexão. Se você assumir, a partida continua de onde parou, com todos nos mesmos lugares. ${who} pode voltar quando quiser. Depois, deixe o jogo aberto na sua tela.`,
+      confirm: 'Assumir',
+      cancel: 'Esperar',
+      guard: 400,
+      onConfirm: () => takeOver(s, 'A sala agora é sua. Deixe o jogo aberto na tela.'),
+    }));
+  }
+
+  async function rejoin(code, n) {
+    const keep = gen;
+    if (game) game.setStatus('reconectando');
+    ui.toast('Outra pessoa assumiu a sala enquanto você estava fora. Voltando…', 'info', 5000);
+    try {
+      const s = await net.joinRoom(code, { name: n, waitMs: 30_000, cancelled: () => gen !== keep });
+      if (gen !== keep) { s.leave(); return; }
+      swapSession(s, n);
+    } catch (e) {
+      if (gen !== keep) return;
+      teardown({ keepRoom: true });
+      showHome();
+      ui.toast(errMsg(e, 'Não foi possível voltar à sala. Seu lugar continua guardado.'), 'error', 4200);
+    }
+  }
+
+  // Troca de papel no meio da partida (convidado vira dono ou o contrário): a tela continua a mesma.
+  function swapSession(s, n) {
+    const keep = { leftAt, recapKey, unread };
+    s.__name = n;
+    attach(s, 'online');
+    ({ leftAt, recapKey, unread } = keep);
+    rememberRoom();
+    destroyMap();
+    destroyGame();
+    if (s.state) { screen = 'message'; onState(s.state, []); } else showLobby();
   }
 
   function enterOnline(s, n) {
@@ -341,9 +415,10 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     session = null;
     gen += 1;
     ui.closeSheet();
+    const heir = !!s && !!s.isHost && !!s.heir; // a sala passa para outra pessoa: volta-se a ela como convidado
     if (s) { try { s.leave(); } catch { /* ignora */ } }
     if (kind === 'online') {
-      if (keepRoom) rememberRoomFor(s);
+      if (keepRoom) rememberRoomFor(s, !!s.isHost && !heir);
       else store.set(K_LAST, null);
     }
     kind = null;
@@ -351,15 +426,16 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     destroyGame();
   }
 
-  function rememberRoomFor(s) {
+  function rememberRoomFor(s, isHost = !!s?.isHost) {
     if (!s || !s.code) return;
-    store.set(K_LAST, JSON.stringify({ code: s.code, isHost: !!s.isHost, name: s.__name || name, ts: Date.now() }));
+    store.set(K_LAST, JSON.stringify({ code: s.code, isHost, name: s.__name || name, ts: Date.now() }));
   }
 
   function leave() {
     // Convidado saindo com a partida em andamento: o lugar continua guardado
     // (o net mantém o token) e a tela inicial oferece "Voltar para a sala".
-    const keepRoom = kind === 'online' && !!session && !session.isHost && !!shown && !isOver(shown);
+    // O dono também: se a sala passa para outra pessoa, ele pode voltar como convidado.
+    const keepRoom = kind === 'online' && !!session && (!session.isHost || !!session.heir) && !!shown && !isOver(shown);
     teardown({ keepRoom });
     showHome();
   }
@@ -620,6 +696,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       }
     }
     announce(st, events);
+    trackWait(before, st);
+    showWait(st);
 
     if (over && screen === 'game') {
       await delay(events.length ? 1500 : 0);
@@ -662,6 +740,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     game = ui.createGameScreen(root, {
       viewBox: geo && geo.VIEWBOX,
       onReconnect: canReconnect() ? reconnectNow : null,
+      onTakeOver: askTakeOver,
+      talk: canTalk(),
       onCards: openCards,
       onMission: openMission,
       onLog: openLog,
@@ -683,6 +763,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       onClear: () => { clearSel(); if (shown) renderGame(shown); },
     });
     game.setStatus(kind === 'online' ? status : null);
+    game.setUnread(unread);
+    if (session.canTakeOver) game.setTakeover(hostName(session));
     destroyMap();
     try {
       map = createMap(game.mapEl, { geo, data: mapInfo.data, name: mapInfo.name });
@@ -776,7 +858,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
             game.handoffFor = null;
             game.hideHandoff();
             sound.play('turn');
-            if (shown) renderGame(shown);
+            if (shown) { renderGame(shown); showWait(shown); }
           },
         });
       }
@@ -918,6 +1000,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
   /* ---------------- jogo: toques e ações ---------------- */
 
   function onTap(terr) {
+    if (game) game.hideRecap();
     const st = shown;
     if (!st || !game || game.handoffVisible) return;
     if (!terr) {
@@ -1157,16 +1240,77 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     openSheet(ui.missionSheet({ text: p.mission.text, mode: st.mode, lostTarget: p.mission.lostTarget }));
   }
 
+  /* ---------------- conversa e histórico ---------------- */
+
+  const canTalk = () => kind === 'online' && !!session && typeof session.chat === 'function';
+
+  const person = (id) => {
+    const st = shown;
+    const p = (st && playerById(st, id)) || (session?.lobby?.players || []).find((x) => x.id === id);
+    return { name: p ? p.name : 'Alguém', color: st ? playerColor(st, id) : '#9aa0a6', mine: id === session?.me };
+  };
+
+  function onChat(m, old) {
+    const view = { ...person(m.who), text: m.text, react: m.react };
+    if (talk && ui.sheetIsOpen('sheet-talk')) {
+      talk.add(view);
+      if (talkTab === 'chat') return;
+    }
+    if (view.mine) return;
+    unread += 1;
+    if (game) game.setUnread(unread);
+    if (!old && !ui.sheetIsOpen()) ui.chatToast(view);
+  }
+
   function openLog() {
     const st = shown;
     if (!st) return;
-    const byName = st.players.map((p, i) => ({ name: p.name, color: colorHex(p.color, i) })).sort((a, b) => b.name.length - a.name.length);
-    const entries = [...(st.log || [])].reverse().map((e) => {
-      const msg = typeof e === 'string' ? e : e.msg;
-      const who = byName.find((p) => p.name && msg && msg.startsWith(p.name));
-      return { msg, color: who ? who.color : null };
+    const blocks = logByTurn(st.log).map((b) => ({
+      ...(b.who ? person(b.who) : {}),
+      round: b.round,
+      lines: b.lines.map((l) => shortLine(l, b.who ? person(b.who).name : null)),
+    }));
+    if (!canTalk()) { openSheet(ui.logSheet({ blocks })); return; }
+    const read = () => { unread = 0; if (game) game.setUnread(0); };
+    ui.clearToasts();
+    if (talkTab === 'chat') read();
+    talk = ui.talkSheet({
+      tab: talkTab,
+      messages: (session.messages || []).map((m) => ({ ...person(m.who), text: m.text, react: m.react })),
+      blocks,
+      reactions: net.REACTIONS || [],
+      maxLength: net.CHAT_MAX || 140,
+      onSend: (t) => act(() => session.chat(t)),
+      onReact: (x) => { act(() => session.react(x)); },
+      onTab: (t) => { talkTab = t; if (t === 'chat') read(); },
     });
-    openSheet(ui.logSheet({ entries }));
+    openSheet({ ...talk, onClose: () => { talk = null; } });
+  }
+
+  // Dentro do bloco de um jogador o nome dele não se repete em cada linha.
+  function shortLine(line, who) {
+    if (!who || !line.startsWith(`${who} `)) return line;
+    const rest = line.slice(who.length + 1);
+    return rest.charAt(0).toUpperCase() + rest.slice(1);
+  }
+
+  /* ---------------- resumo da espera ---------------- */
+
+  function trackWait(before, st) {
+    if (!before) return;
+    const was = curPlayer(before);
+    if (was && was.id !== curPlayer(st).id && !was.isBot) leftAt[was.id] = st;
+    if (game && game.recapVisible && !(canAct(st) && st.turn.phase === 'reinforce')) game.hideRecap();
+  }
+
+  function showWait(st) {
+    if (!game || !canAct(st) || game.handoffVisible || st.turn.phase !== 'reinforce') return;
+    const me = viewerId(st);
+    const key = `${me}:${st.turn.round}`;
+    if (recapKey === key) return;
+    recapKey = key;
+    const lines = recap(leftAt[me], st, me, mapInfo).map((l) => ({ ...l, color: playerColor(st, l.who) }));
+    if (lines.length) game.showRecap({ lines, onAll: () => { game.hideRecap(); talkTab = 'log'; openLog(); } });
   }
 
   function openMenu() {
@@ -1191,12 +1335,13 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       items.push({ icon: 'book', label: 'Como jogar', id: 'menu-rules', onClick: openRules });
       items.push({ icon: 'expand', label: 'Ver o mapa inteiro', id: 'menu-reset', onClick: () => { ui.closeSheet(); safe(() => map.resetView()); } });
     }
+    const heir = kind === 'online' && session.isHost ? session.heir : null;
     items.push({
       icon: 'exit', label: 'Sair da partida', danger: true, id: 'menu-leave',
-      desc: kind === 'online' && session.isHost ? 'A sala será fechada para todos' : kind === 'local' ? 'A partida neste aparelho será encerrada' : 'Você pode voltar com o mesmo código',
+      desc: heir ? `A sala passa para ${heir} e a partida continua` : kind === 'online' && session.isHost ? 'A sala será fechada para todos' : kind === 'local' ? 'A partida neste aparelho será encerrada' : 'Você pode voltar com o mesmo código',
       onClick: () => openSheet(ui.confirmSheet({
         title: 'Sair da partida?',
-        text: kind === 'online' && session.isHost ? 'Você é o anfitrião: ao sair, a partida acaba para todos.' : kind === 'local' ? 'O progresso desta partida será perdido.' : 'A partida continua sem você. Dá para voltar pela tela inicial.',
+        text: heir ? `A partida continua sem você: ${heir} passa a cuidar da sala. Seu lugar fica guardado e dá para voltar pela tela inicial.` : kind === 'online' && session.isHost ? 'Você é o anfitrião: ao sair, a partida acaba para todos.' : kind === 'local' ? 'O progresso desta partida será perdido.' : 'A partida continua sem você. Dá para voltar pela tela inicial.',
         confirm: 'Sair', danger: true, onConfirm: leave,
       })),
     });

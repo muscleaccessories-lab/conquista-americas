@@ -861,10 +861,62 @@ h1, h2, h3, p { margin: 0; }
 .mission-text { font-size: 18px; font-weight: 650; line-height: 1.4; padding-top: 7px; }
 
 /* Histórico */
-.log { list-style: none; margin: 0; padding: 0; display: grid; }
-.log-item { display: flex; gap: 12px; align-items: baseline; padding: 11px 0; border-bottom: 1px solid var(--line); font-size: 15px; }
-.log-item:last-child { border-bottom: 0; }
-.log-item .dot { width: 10px; height: 10px; transform: translateY(1px); }
+.log { display: grid; }
+.log-turn { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.log-turn:last-child { border-bottom: 0; }
+.log-who { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 700; }
+.log-who .dot { width: 11px; height: 11px; }
+.log-round { margin-left: auto; font-weight: 500; font-size: 13px; color: var(--ink-3); }
+.log-lines { list-style: none; margin: 6px 0 0; padding: 0 0 0 19px; display: grid; gap: 5px; }
+.log-item { font-size: 15px; line-height: 1.4; color: var(--ink-2); }
+
+/* Conversa da sala */
+.sheet-talk { height: min(620px, calc(100dvh - var(--sat) - 40px)); }
+.sheet-talk .sheet-body { display: flex; flex-direction: column; overflow: hidden; padding-top: 6px; }
+.talk { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
+.talk-chat { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; }
+.talk-chat[hidden], .talk-log[hidden] { display: none; }
+.talk-log { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.talk-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.talk-empty { padding: 12px 0; }
+.talk-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.msg { display: grid; gap: 3px; justify-items: start; align-self: flex-start; max-width: 84%; }
+.msg.is-mine { align-self: flex-end; justify-items: end; }
+.msg-who { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
+.msg-who .dot { width: 9px; height: 9px; }
+.msg-text { padding: 8px 12px; border-radius: 14px; background: var(--surface-2); font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
+.msg.is-mine .msg-text { background: var(--accent-soft); }
+.msg.is-react .msg-text { padding: 0; background: none; font-size: 32px; line-height: 1.1; }
+.talk-reacts { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; flex: none; }
+.react { height: 44px; border: 0; border-radius: 12px; background: var(--surface-2); font-size: 22px; line-height: 1; padding: 0; }
+.react:active { transform: scale(0.92); }
+@media (max-width: 370px) { .talk-reacts { grid-template-columns: repeat(4, 1fr); } }
+.talk-form { display: flex; gap: 8px; flex: none; }
+.talk-input { flex: 1; min-width: 0; font-size: 16px; }
+
+/* Resumo da espera */
+.recap {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  z-index: 8;
+  max-width: 420px;
+  margin: 0 auto;
+  padding: 8px 8px 8px 16px;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-2);
+  animation: enter 220ms var(--ease);
+}
+.recap[hidden] { display: none; }
+.recap-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.recap-title { font-size: 15px; font-weight: 750; letter-spacing: -0.01em; }
+.recap-list { list-style: none; margin: 0; padding: 0 8px 0 0; display: grid; gap: 6px; }
+.recap-item { display: flex; align-items: baseline; gap: 9px; font-size: 15px; line-height: 1.35; }
+.recap-item .dot { width: 10px; height: 10px; flex: none; transform: translateY(1px); }
+.recap-item.is-lost { font-weight: 650; }
+.recap .btn-sm { margin-left: -10px; }
+@media (min-width: 900px) { .recap { left: auto; right: 16px; width: 360px; } }
 
 .sheet-confirm .btn-row .btn { width: 100%; }
 
@@ -971,6 +1023,11 @@ div.next-match, .next-match > summary { display: grid; gap: 4px; padding: 14px 1
 }
 .toast-error { background: var(--danger); }
 .toast-event { background: var(--accent); }
+.toast-chat { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-2); font-weight: 500; }
+.toast-chat .dot { width: 11px; height: 11px; flex: none; }
+.chat-toast-text { overflow-wrap: anywhere; }
+.toast-chat.is-react .chat-toast-text { display: flex; align-items: center; gap: 8px; }
+.chat-toast-react { font-size: 26px; line-height: 1; }
 .toast-mark { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: rgba(255, 255, 255, 0.22); font-weight: 800; font-size: 13px; flex: none; }
 .toast.is-leaving { opacity: 0; transform: translateY(-6px); transition: opacity 200ms, transform 200ms; }
 

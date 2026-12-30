@@ -9,7 +9,7 @@ import { PLAYER_COLORS, CARD_SYMBOLS, TRADE_VALUES } from './constants.js';
 export const STATE_VERSION = 2;
 export const JOKER = 'coringa';
 const JOKERS = 2;
-const LOG_MAX = 40;
+export const LOG_MAX = 60;
 const MAX_DICE = 3;
 
 const mapOf = (state) => getMap(state.mapId);
@@ -571,6 +571,8 @@ function doAttack(state, pid, a) {
   if (dice < 1 || dice > maxDice) fail(`Escolha de 1 a ${maxDice} dado(s).`);
 
   const defender = state.owner[to];
+  let lostA = 0;
+  let lostD = 0;
   for (;;) {
     const ra = rollDice(state, dice);
     const rd = rollDice(state, Math.min(MAX_DICE, state.armies[to]));
@@ -580,17 +582,32 @@ function doAttack(state, pid, a) {
     const lossD = pairs - lossA;
     state.armies[from] -= lossA;
     state.armies[to] -= lossD;
+    lostA += lossA;
+    lostD += lossD;
     state.turn.lastRoll = { a: ra, d: rd, from, to };
     state._events.push({ type: 'roll', from, to, a: ra, d: rd, lossA, lossD });
 
     if (state.armies[to] === 0) {
+      logAttack(state, pid, from, to, defender, lostA, lostD, true);
       conquer(state, pid, from, to, defender, dice);
       return;
     }
     if (!a.blitz || state.armies[from] < 2) break;
     dice = Math.min(dice, state.armies[from] - 1); // continua com os dados escolhidos enquanto der
   }
-  log(state, `${nameOf(state, pid)} atacou ${terrName(state, to)} a partir de ${terrName(state, from)}.`);
+  logAttack(state, pid, from, to, defender, lostA, lostD, false);
+}
+
+// Uma linha por batalha: rolagens seguidas do mesmo ataque somam na mesma linha.
+function logAttack(state, pid, from, to, defender, lostA, lostD, won) {
+  const key = `${pid}:${from}:${to}`;
+  const last = state.log[state.log.length - 1];
+  const same = last && last.key === key;
+  const a = lostA + (same ? last.a : 0);
+  const d = lostD + (same ? last.d : 0);
+  if (same) state.log.pop();
+  log(state, `${nameOf(state, pid)} ${won ? 'tomou' : 'atacou'} ${terrName(state, to)}, de ${nameOf(state, defender)}${won ? '' : ', sem conquistar'} (perdeu ${a}, derrubou ${d}).`);
+  if (!won) Object.assign(state.log[state.log.length - 1], { key, a, d });
 }
 
 function conquer(state, pid, from, to, defender, diceUsed) {
@@ -602,7 +619,6 @@ function conquer(state, pid, from, to, defender, diceUsed) {
   state.armies[from] -= 1;
   state.armies[to] = 1;
   state._events.push({ type: 'conquer', terr: to, from, by: pid, prev: defender });
-  log(state, `${nameOf(state, pid)} conquistou ${terrName(state, to)}.`);
   if (max > 1) {
     state.turn.pending = { from, to, min: 1, max };
     state.turn.phase = 'occupy';
@@ -743,6 +759,7 @@ function startTurn(state) {
   });
   countToPlace(state);
   log(state, `Vez de ${p.name} (rodada ${state.turn.round}).`);
+  Object.assign(state.log[state.log.length - 1], { turn: p.id, round: state.turn.round });
 }
 
 // ---------- Vitória ----------
@@ -764,17 +781,27 @@ function checkVictory(state, pid) {
 }
 
 // ---------- Bot ----------
+// Joga só com o que qualquer jogador vê (terras, exércitos, número de cartas) e com o próprio objetivo.
 
-// O que interessa ao bot: regiões e alvo do objetivo ou, sem isso, onde já é forte.
+// Pesos do bot, ajustados em milhares de partidas simuladas contra a versão anterior.
+export const BOT = {
+  land: 1, share: 1, focus: 2, close: 0.4, target: 2, leader: 0.3, deny: 0.5, cards: 0.3, card: 1,
+  hold: 0.5, guard: 0.4, enough: 0.9, extra: 0, minFirst: 0.5, minMore: 0.58, army: 0.1, open: 0.2,
+  keep: 0.5, shift: 0.5,
+};
+
+// O que interessa ao bot: regiões que vale fechar, alvo do objetivo e quem está na frente.
 function botPlan(state, p) {
   const { REGIONS } = mapOf(state).data;
   const m = p.mission;
   const share = {};
+  const size = {};
   for (const r of REGIONS) {
     const terrs = terrsOf(mapOf(state)).filter((t) => t.region === r.id);
+    size[r.id] = terrs.length;
     share[r.id] = terrs.filter((t) => state.owner[t.id] === p.id).length / terrs.length;
   }
-  const strongest = (skip) => REGIONS.filter((r) => share[r.id] < 1 && !skip.includes(r.id))
+  const strongest = (skip) => REGIONS.filter((r) => !skip.includes(r.id))
     .sort((x, y) => share[y.id] * 4 + y.bonus * 0.1 - share[x.id] * 4 - x.bonus * 0.1).map((r) => r.id)[0];
   const regions = new Set(m && m.type === 'regions' ? m.regions : []);
   if (!m || m.type !== 'regions' || m.extra) {
@@ -782,28 +809,91 @@ function botPlan(state, p) {
     if (s) regions.add(s);
   }
   const mine = territoriesOf(state, p.id);
+  // Força de cada adversário: terras e bônus de região. O mais forte vira alvo preferido.
+  const power = Object.fromEntries(state.players.filter((q) => q.alive).map((q) => [q.id,
+    territoriesOf(state, q.id).length / 2 + REGIONS.reduce((s, r) => s + (ownsRegion(state, q.id, r.id) ? r.bonus : 0), 0)]));
+  const rivals = Object.entries(power).filter(([id]) => id !== p.id).sort((x, y) => y[1] - x[1]);
   return {
     share,
+    size,
     regions,
     target: m && m.type === 'eliminate' ? m.targetId : null,
+    leader: rivals.length > 1 && rivals[0][1] >= rivals[1][1] * 1.25 ? rivals[0][0] : null,
     // Objetivo "2 ou mais em cada": passa a guarnecer quando já tem quase toda a terra.
     garrison: !!m && m.type === 'count2' && mine.length >= m.count,
   };
 }
 
-// Quanto vale conquistar `to` (sempre > 0).
-function prize(state, p, plan, to) {
+// Quanto vale conquistar `to` (sempre > 0). `owner` pode ser um mapa imaginado durante o planejamento.
+function prize(state, p, plan, to, owner = state.owner) {
   const map = mapOf(state);
   const { region } = map.terr[to];
-  const owner = state.owner[to];
-  let v = 1 + (plan.share[region] || 0);
-  if (plan.regions.has(region)) v += 1.5;
-  if (owner === plan.target) v += 2;
-  if (ownsRegion(state, owner, region)) v += 1.2; // tira o bônus do adversário
-  const left = territoriesOf(state, owner).length;
+  const foe = owner[to];
+  const { bonus } = map.region[region];
+  const missing = terrsOf(map).filter((t) => t.region === region && owner[t.id] !== p.id).length;
+  let v = BOT.land + (1 - missing / plan.size[region]) * BOT.share;
+  if (plan.regions.has(region)) v += BOT.focus;
+  if (missing === 1) v += bonus * BOT.close; // fecha a região
+  if (foe === plan.target) v += BOT.target;
+  if (foe === plan.leader) v += BOT.leader;
+  if (missing === plan.size[region] && terrsOf(map).every((t) => t.region !== region || owner[t.id] === foe)) v += bonus * BOT.deny;
+  const left = terrsOf(map).filter((t) => owner[t.id] === foe).length;
   // Eliminar rende as cartas; mas não entrega o objetivo de quem caça este jogador (não se sabe quem é).
-  if (left <= 3) v += (4 - left) * 0.6 + findPlayer(state, owner).cards.length * 0.2;
+  if (left <= 3) v += (4 - left) * 0.6 + findPlayer(state, foe).cards.length * BOT.cards;
+  if (missionDone({ ...state, owner: { ...owner, [to]: p.id } }, p)) v += 30;
   return v;
+}
+
+// Quanto custa perder `t`.
+function worth(state, p, plan, t) {
+  const map = mapOf(state);
+  const { region } = map.terr[t];
+  let v = 1 + (plan.share[region] || 0);
+  if (ownsRegion(state, p.id, region)) v += map.region[region].bonus * BOT.hold;
+  else if (plan.regions.has(region)) v += 0.5;
+  return v;
+}
+
+// Risco de perder `t` com `a` exércitos: a maior pilha vizinha, mais um reforço provável.
+function risk(state, t, a) {
+  let worst = 0;
+  for (const e of enemyNeighbors(state, t)) {
+    if (state.armies[e] > 1 || BOT.extra > 0) worst = Math.max(worst, conquerChance(state.armies[e] + BOT.extra, a));
+  }
+  return worst;
+}
+
+// Valor de uma pilha de `a` exércitos em `from`: vai tomando os vizinhos que mais compensam,
+// deixando até 3 em cada conquista, enquanto a chance continuar boa.
+function campaign(state, p, plan, from, a, fresh = !state.turn.conquered) {
+  const map = mapOf(state);
+  const owner = { ...state.owner };
+  let sure = 1;
+  let total = 0;
+  let took = !fresh;
+  let left = a;
+  let at = from;
+  for (let step = 0; step < 6 && left > 1; step++) {
+    let best = null;
+    for (const to of map.terr[at].adj) {
+      if (owner[to] === p.id) continue;
+      const c = conquerChance(left, state.armies[to]);
+      if (c < 0.4) continue;
+      const v = c * prize(state, p, plan, to, owner);
+      if (!best || v > best.v) best = { to, c, v };
+    }
+    if (!best) break;
+    total += sure * (best.v + (took ? 0 : best.c * BOT.card));
+    took = true;
+    sure *= best.c;
+    // Perda média de quem ataca com 3 dados contra 3: um pouco mais que a defesa.
+    left -= Math.round(state.armies[best.to] * 1.1);
+    owner[best.to] = p.id;
+    if (left <= 1) break;
+    const pass = Math.min(3, left - 1);
+    left -= pass;
+  }
+  return total;
 }
 
 function threat(state, t) {
@@ -821,39 +911,76 @@ function bestPlacement(state, p, plan) {
     if (thin.length) return { terr: thin[0], n: 1 };
   }
   const border = options.filter((t) => enemyNeighbors(state, t).length > 0);
-  let best = (border.length ? border : options)[0];
+  // Na primeira rodada ninguém ataca: vale montar a pilha e se defender.
+  const gain = (t, k) => {
+    const a = state.armies[t];
+    const push = campaign(state, p, plan, t, a + k) - campaign(state, p, plan, t, a);
+    const guard = (risk(state, t, a) - risk(state, t, a + k)) * worth(state, p, plan, t);
+    return push + guard * BOT.guard + (plan.regions.has(mapOf(state).terr[t].region) ? 0.1 : 0);
+  };
+  let best = { terr: (border.length ? border : options)[0], n };
   let bestScore = -Infinity;
   for (const t of border) {
-    const a = state.armies[t] + n;
-    let score = 0;
-    for (const e of enemyNeighbors(state, t)) score = Math.max(score, conquerChance(a, state.armies[e]) * prize(state, p, plan, e));
-    score += Math.min(2, Math.max(0, threat(state, t) - state.armies[t]) * 0.15);
-    if (plan.regions.has(mapOf(state).terr[t].region)) score += 0.3;
-    if (score > bestScore) { bestScore = score; best = t; }
+    const score = gain(t, n);
+    if (score > bestScore) { bestScore = score; best = { terr: t, n }; }
   }
-  return { terr: best, n: n > 11 ? Math.ceil(n / 2) : n };
+  // Se menos gente já rende quase o mesmo ali, guarda o resto para outra frente.
+  if (border.length > 1 && n > 2) {
+    for (let k = Math.ceil(n / 3); k < n; k++) {
+      if (gain(best.terr, k) >= bestScore * BOT.enough) { best.n = k; break; }
+    }
+  }
+  return best;
 }
 
 function bestAttack(state, p, plan) {
   const { round, conquered } = state.turn;
   // Exige boa chance; sem carta ainda neste turno, arrisca mais. Da rodada 12 em diante a
   // exigência cai até zero, para duas pilhas grandes frente a frente não travarem a partida.
-  const min = (conquered ? 0.66 : 0.5) - Math.max(0, round - 12) * 0.025;
+  const hurry = Math.max(0, round - 12) * 0.025;
   let best = null;
   let bestScore = -Infinity;
   for (const from of territoriesOf(state, p.id)) {
-    if (state.armies[from] < 2) continue;
+    const a = state.armies[from];
+    if (a < 2) continue;
+    const base = risk(state, from, a);
     for (const to of enemyNeighbors(state, from)) {
-      const chance = conquerChance(state.armies[from], state.armies[to]);
+      const d = state.armies[to];
+      const chance = conquerChance(a, d);
+      const v = prize(state, p, plan, to) + (conquered ? 0 : BOT.card);
+      const min = (conquered ? BOT.minMore : BOT.minFirst) - hurry - (v >= 30 ? 0.35 : 0);
       if (chance < min) continue;
-      const score = chance * prize(state, p, plan, to) - Math.min(1, state.armies[to] * 0.05);
+      // O que se gasta em exércitos e o quanto a origem fica descoberta.
+      const spent = Math.min(a - 1, d * 1.1, 15) * BOT.army; // com teto: pilhas enormes também precisam se enfrentar
+      const after = Math.max(1, a - Math.round(d * 1.1) - Math.min(3, a - 1));
+      const open = Math.max(0, risk(state, from, after) - base) * worth(state, p, plan, from) * BOT.open;
+      const score = chance * v - spent - open;
+      if (score + hurry * 40 <= 0) continue;
       if (score > bestScore) { bestScore = score; best = { from, to }; }
     }
   }
   return best;
 }
 
-// Leva exércitos do interior para a fronteira, um passo por vez.
+// Quantos passam para a conquista: o lado que ainda tem inimigos (ou o mais ameaçado) fica com mais.
+function bestOccupy(state, p, plan) {
+  const { from, to, min, max } = state.turn.pending;
+  if (!enemyNeighbors(state, to).length) return enemyNeighbors(state, from).length ? min : max;
+  if (!enemyNeighbors(state, from).length) return max;
+  let best = max;
+  let bestScore = -Infinity;
+  for (let n = max; n >= min; n--) {
+    const a = state.armies[from] - (n - min);
+    const b = state.armies[to] + (n - min);
+    const score = campaign(state, p, plan, from, a) + campaign(state, p, plan, to, b)
+      - (risk(state, from, a) * worth(state, p, plan, from) + risk(state, to, b) * worth(state, p, plan, to)) * BOT.open;
+    if (score > bestScore) { bestScore = score; best = n; }
+  }
+  return best;
+}
+
+// Movimentos do fim do turno, um passo por vez: o interior vai para a fronteira, e uma pilha de
+// fronteira passa para a vizinha quando ali ela vai valer mais no próximo turno.
 function bestMove(state, p, plan) {
   const map = mapOf(state);
   const mine = territoriesOf(state, p.id);
@@ -863,6 +990,9 @@ function bestMove(state, p, plan) {
     const cur = queue.shift();
     for (const n of map.terr[cur].adj) if (state.owner[n] === p.id && !(n in dist)) { dist[n] = dist[cur] + 1; queue.push(n); }
   }
+  const strength = (t, a) => campaign(state, p, plan, t, a, true) - risk(state, t, a) * worth(state, p, plan, t) * BOT.keep;
+  let best = null;
+  let bestGain = BOT.shift;
   for (const from of mine) {
     let n = movableFrom(state, from);
     if (plan.garrison) {
@@ -870,14 +1000,23 @@ function bestMove(state, p, plan) {
       if (thin) return { type: 'move', from, to: thin, n: 1 };
       n = Math.min(n, state.armies[from] - 2);
     }
-    if (n < 1 || !dist[from]) continue;
-    const next = moveTargets(state, from).filter((t) => dist[t] < dist[from]);
-    if (!next.length) continue;
-    const need = (t) => threat(state, t) - state.armies[t];
-    const to = next.reduce((b, t) => (need(t) > need(b) ? t : b));
-    return { type: 'move', from, to, n };
+    if (n < 1) continue;
+    if (dist[from]) {
+      const next = moveTargets(state, from).filter((t) => dist[t] < dist[from]);
+      if (!next.length) continue;
+      const add = (t) => (dist[t] ? 0 : strength(t, state.armies[t] + n) - strength(t, state.armies[t]))
+        + (threat(state, t) - state.armies[t]) * 0.05;
+      return { type: 'move', from, to: next.reduce((b, t) => (add(t) > add(b) ? t : b)), n };
+    }
+    const a = state.armies[from];
+    const loses = strength(from, a) - strength(from, a - n);
+    for (const to of moveTargets(state, from)) {
+      if (dist[to]) continue;
+      const gain = strength(to, state.armies[to] + n) - strength(to, state.armies[to]) - loses;
+      if (gain > bestGain) { bestGain = gain; best = { type: 'move', from, to, n }; }
+    }
   }
-  return null;
+  return best;
 }
 
 // Devolve uma ação válida para o bot (ou null se não for a vez dele / partida acabou).
@@ -893,10 +1032,7 @@ export function botAction(state, playerId) {
     return { type: 'place', ...bestPlacement(state, p, plan) };
   }
   if (phase === 'occupy') {
-    const { from, to, max } = state.turn.pending;
-    // Avança com tudo, a não ser que a origem fique exposta e o destino não.
-    const n = enemyNeighbors(state, from).length && !enemyNeighbors(state, to).length ? 1 : max;
-    return { type: 'occupy', n };
+    return { type: 'occupy', n: bestOccupy(state, p, plan) };
   }
   if (phase === 'attack') {
     const atk = bestAttack(state, p, plan);

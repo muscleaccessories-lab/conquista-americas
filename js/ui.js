@@ -47,6 +47,7 @@ const ICONS = {
   flag: `<svg ${S} viewBox="0 0 24 24"><path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/></svg>`,
   cards: `<svg ${S} viewBox="0 0 24 24"><rect x="7" y="5" width="11" height="15" rx="2"/><path d="M4.5 16.5 4 8a2 2 0 0 1 1.9-2.1"/></svg>`,
   history: `<svg ${S} viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3.5 4.5V8H7"/><path d="M12 7.5V12l3 2"/></svg>`,
+  chat: `<svg ${S} viewBox="0 0 24 24"><path d="M20.5 11.5c0 4-3.8 7-8.5 7-1.1 0-2.2-.2-3.2-.5L4.5 20l1-3.4c-1.3-1.3-2-3-2-5.1 0-4 3.8-7 8.5-7s8.5 3 8.5 7z"/><path d="M8.5 10.2h7M8.5 13.2h4.5"/></svg>`,
   more: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`,
   users: `<svg ${S} viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><path d="M16 5.2a3 3 0 0 1 0 5.6M18 14.3c1.6.7 2.6 2.2 3 4.7"/></svg>`,
   link: `<svg ${S} viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>`,
@@ -670,7 +671,7 @@ export function renderLobby(root, h0) {
       players.replaceChildren(...ps.map((p, i) => {
         const tags = [];
         if (p.id === me) tags.push('Você');
-        if (i === 0) tags.push('Anfitrião');
+        if (lobby.host ? p.id === lobby.host : i === 0) tags.push('Anfitrião');
         if (p.isBot) tags.push('Computador');
         const offline = !p.isBot && p.online === false;
         return h('li', { class: 'player-row' },
@@ -774,12 +775,22 @@ export function createGameScreen(root, cb) {
   };
   const cardsBtn = iconButton('cards', 'Cartas', () => cb.onCards(), { class: 'hud-btn', badge: '0', attrs: { id: 'btn-cards' } });
   const missionBtn = iconButton('flag', 'Meu objetivo', () => cb.onMission(), { class: 'hud-btn', attrs: { id: 'btn-mission' } });
-  const logBtn = iconButton('history', 'Histórico', () => cb.onLog(), { class: 'hud-btn', attrs: { id: 'btn-log' } });
+  // Nas salas o mesmo botão abre a conversa e o histórico, em abas.
+  const logBtn = cb.talk
+    ? iconButton('chat', 'Conversa e histórico', () => cb.onLog(), { class: 'hud-btn', badge: '0', attrs: { id: 'btn-log' } })
+    : iconButton('history', 'Histórico', () => cb.onLog(), { class: 'hud-btn', attrs: { id: 'btn-log' } });
+  if (cb.talk) logBtn.querySelector('.badge').hidden = true;
   const menuBtn = iconButton('more', 'Mais opções', () => cb.onMenu(), { class: 'hud-btn', attrs: { id: 'btn-menu' } });
   // Faixa de "sem conexão" com o botão Reconectar (só aparece com status 'offline').
   const reconnectBtn = button('Reconectar', () => cb.onReconnect && cb.onReconnect(), { variant: 'primary', cls: 'btn-sm', iconName: 'restart', attrs: { id: 'btn-reconnect' } });
   const offlineBar = h('div', { class: 'hud-offline', hidden: true, role: 'status' },
     h('span', { class: 'hud-offline-text' }, 'Sem conexão com a sala.'), reconnectBtn);
+  // O dono da sala sumiu e este aparelho pode continuar a partida.
+  const takeText = h('span', { class: 'hud-offline-text' });
+  const takeBtn = button('Assumir a sala', () => cb.onTakeOver && cb.onTakeOver(), { variant: 'primary', cls: 'btn-sm', attrs: { id: 'btn-takeover' } });
+  const takeBar = h('div', { class: 'hud-offline', id: 'takeover', hidden: true, role: 'status' }, takeText, takeBtn);
+  const paintBars = () => { offlineBar.hidden = !takeBar.hidden || !offline; };
+  let offline = false;
 
   const clockText = h('span', { class: 'clock-n' });
   const clock = h('span', { class: 'clock', id: 'clock', role: 'timer', hidden: true }, icon('clock'), clockText);
@@ -795,7 +806,8 @@ export function createGameScreen(root, cb) {
     clock,
     h('div', { class: 'hud-actions' }, h('span', { class: 'conn-wrap' }, statusDot), missionBtn, cardsBtn, logBtn, menuBtn),
     score,
-    offlineBar);
+    offlineBar,
+    takeBar);
 
   const board = createDiceBoard();
   const panelHead = h('div', { class: 'panel-part' });
@@ -803,8 +815,9 @@ export function createGameScreen(root, cb) {
   // A mesa de dados fica sempre no mesmo lugar do painel: trocar o resto não corta a rolagem.
   const panel = h('section', { class: 'hud-panel', id: 'panel', tabindex: '-1', 'aria-label': 'Painel da jogada' }, panelHead, board.el, panelBody);
   const overlay = h('div', { class: 'handoff', hidden: true });
+  const recapEl = h('aside', { class: 'recap', id: 'recap', hidden: true, 'aria-label': 'O que aconteceu desde a sua última vez' });
 
-  root.replaceChildren(h('main', { class: 'screen screen-game' }, mapEl, banner, topbar, panel, overlay));
+  root.replaceChildren(h('main', { class: 'screen screen-game' }, mapEl, banner, recapEl, topbar, panel, overlay));
 
   // Publica no contêiner do mapa quanto da tela o HUD cobre (para o map.js enquadrar o mapa):
   // --hud-top / --hud-bottom em px e o atributo data-hud-insets="top,right,bottom,left".
@@ -1105,7 +1118,6 @@ export function createGameScreen(root, cb) {
     setStatus(s) {
       if (!s) { statusDot.parentElement.hidden = true; statusText.textContent = ''; turnMeta.hidden = false; return; }
       statusDot.parentElement.hidden = false;
-      if (s !== 'offline') offlineBar.hidden = true;
       statusDot.className = `conn conn-${s}`;
       const label = { online: 'Conectado', conectando: 'Conectando…', reconectando: 'Reconectando…', offline: 'Sem conexão' }[s] || s;
       statusDot.setAttribute('aria-label', label);
@@ -1113,8 +1125,36 @@ export function createGameScreen(root, cb) {
       statusText.textContent = s === 'online' ? '' : label;
       turnMeta.hidden = s !== 'online';
       paintMeta();
-      offlineBar.hidden = !(s === 'offline' && typeof cb.onReconnect === 'function');
+      offline = s === 'offline' && typeof cb.onReconnect === 'function';
+      paintBars();
     },
+    // name: quem é o dono que sumiu; null esconde a faixa.
+    setTakeover(name) {
+      takeBar.hidden = name == null;
+      takeText.textContent = name == null ? '' : `${name} está sem conexão.`;
+      paintBars();
+      requestAnimationFrame(publishInsets);
+    },
+    setUnread(n) {
+      const b = logBtn.querySelector('.badge');
+      if (!b) return;
+      b.textContent = n > 9 ? '9+' : n;
+      b.hidden = !n;
+      logBtn.setAttribute('aria-label', n ? `Conversa e histórico, ${n} ${n === 1 ? 'mensagem nova' : 'mensagens novas'}` : 'Conversa e histórico');
+    },
+    // Resumo do que mudou enquanto a pessoa esperava. Não bloqueia: some ao jogar.
+    showRecap({ lines, onAll }) {
+      const max = 4;
+      recapEl.style.top = `${Math.round(topbar.getBoundingClientRect().bottom) + 8}px`;
+      recapEl.replaceChildren(
+        h('div', { class: 'recap-head' }, h('h2', { class: 'recap-title' }, 'Enquanto você esperava'),
+          iconButton('close', 'Fechar resumo', () => { recapEl.hidden = true; }, { class: 'btn-icon-quiet', attrs: { id: 'recap-close' } })),
+        h('ul', { class: 'recap-list' }, lines.slice(0, max).map((l) => h('li', { class: `recap-item is-${l.kind}` }, dot(l.color || '#9aa0a6', 'dot'), h('span', null, l.text)))),
+        button(lines.length > max ? `Ver tudo (mais ${lines.length - max})` : 'Ver jogada por jogada', onAll, { variant: 'ghost', cls: 'btn-sm', attrs: { id: 'recap-all' } }));
+      recapEl.hidden = false;
+    },
+    hideRecap() { recapEl.hidden = true; },
+    get recapVisible() { return !recapEl.hidden; },
     setPanel,
     showHandoff({ name, color, sub, onConfirm }) {
       overlay.hidden = false;
@@ -1278,11 +1318,64 @@ export function missionSheet({ text, mode, lostTarget }) {
   };
 }
 
-export function logSheet({ entries }) {
-  const list = entries.length
-    ? h('ol', { class: 'log' }, entries.map((e) => h('li', { class: 'log-item' }, e.color ? dot(e.color, 'dot') : h('span', { class: 'dot dot-none' }), h('span', null, e.msg))))
-    : h('p', { class: 'muted' }, 'Nada aconteceu ainda.');
-  return { title: 'Histórico', subtitle: 'Mais recentes primeiro', content: list, cls: 'sheet-log' };
+// blocks: um por vez de jogar, do mais recente ao mais antigo: { name, color, round, lines }.
+function logList(blocks) {
+  const full = blocks.filter((b) => b.lines.length);
+  if (!full.length) return h('p', { class: 'muted' }, 'Nada aconteceu ainda.');
+  return h('div', { class: 'log' }, full.map((b) => h('section', { class: 'log-turn' },
+    h('h3', { class: 'log-who' }, b.color ? dot(b.color, 'dot') : null, h('span', null, b.name || 'Começo'),
+      b.round ? h('span', { class: 'log-round' }, `rodada ${b.round}`) : null),
+    h('ol', { class: 'log-lines' }, b.lines.map((l) => h('li', { class: 'log-item' }, l))))));
+}
+
+export function logSheet({ blocks }) {
+  return { title: 'Histórico', subtitle: 'Mais recentes primeiro', content: logList(blocks), cls: 'sheet-log' };
+}
+
+// Conversa da sala e histórico, em abas. messages: { name, color, mine, text | react }.
+export function talkSheet({ tab = 'chat', messages, blocks, reactions, maxLength, onSend, onReact, onTab }) {
+  const bubble = (m) => h('li', { class: `msg${m.mine ? ' is-mine' : ''}${m.react ? ' is-react' : ''}` },
+    m.mine ? null : h('span', { class: 'msg-who' }, dot(m.color, 'dot'), h('span', null, m.name)),
+    h('span', { class: 'msg-text' }, m.react || m.text));
+  const empty = h('p', { class: 'muted talk-empty' }, 'Ninguém escreveu ainda. Mande uma reação ou uma mensagem.');
+  const list = h('ol', { class: 'talk-list', 'aria-live': 'polite' }, messages.map(bubble));
+  empty.hidden = messages.length > 0;
+  const scroller = h('div', { class: 'talk-scroll' }, empty, list);
+  const toEnd = () => { scroller.scrollTop = scroller.scrollHeight; };
+  const input = h('input', { class: 'input talk-input', id: 'talk-input', type: 'text', maxlength: String(maxLength), placeholder: 'Mensagem', 'aria-label': 'Mensagem', autocomplete: 'off', enterkeyhint: 'send' });
+  const form = h('form', { class: 'talk-form', onSubmit: (e) => {
+    e.preventDefault();
+    if (!input.value.trim()) return;
+    if (onSend(input.value)) input.value = '';
+    input.focus();
+  } }, input, h('button', { type: 'submit', class: 'btn btn-primary', id: 'talk-send' }, h('span', null, 'Enviar')));
+  const chat = h('div', { class: 'talk-chat' }, scroller,
+    h('div', { class: 'talk-reacts', role: 'group', 'aria-label': 'Reações' }, reactions.map((r) => h('button', { type: 'button', class: 'react', 'aria-label': `Reagir com ${r}`, onClick: () => onReact(r) }, r))),
+    form);
+  const log = h('div', { class: 'talk-log' }, logList(blocks));
+  const show = (t) => { chat.hidden = t !== 'chat'; log.hidden = t !== 'log'; if (t === 'chat') requestAnimationFrame(toEnd); };
+  show(tab);
+  return {
+    title: 'Sala',
+    content: h('div', { class: 'talk' },
+      segmented('Conversa ou histórico', [{ value: 'chat', label: 'Conversa' }, { value: 'log', label: 'Histórico' }], tab, (t) => { show(t); onTab(t); }),
+      chat, log),
+    cls: 'sheet-talk',
+    add(m) {
+      empty.hidden = true;
+      list.append(bubble(m));
+      while (list.children.length > 60) list.firstChild.remove();
+      toEnd();
+    },
+  };
+}
+
+// Mensagem que chega com a conversa fechada: balão curto com o nome de quem mandou.
+export function chatToast({ name, color, text, react }) {
+  toast('', 'chat', react ? 2200 : 4200);
+  const t = toastHost.lastChild;
+  t.classList.toggle('is-react', !!react);
+  t.replaceChildren(dot(color, 'dot'), h('span', { class: 'chat-toast-text' }, h('strong', null, name), ' ', h('span', { class: react ? 'chat-toast-react' : '' }, react || text)));
 }
 
 export function menuSheet({ items, sound, fast, onSound, onFast }) {

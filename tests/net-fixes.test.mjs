@@ -261,7 +261,7 @@ test('item 5: modo local também recusa force pela interface', () => {
   s.leave();
 });
 
-test('item 6: anfitrião sai e avisa os convidados antes de fechar', async () => {
+test('item 6: anfitrião fecha a sala e avisa os convidados antes', async () => {
   fakeStorage();
   try {
     const net = memoryNetwork();
@@ -270,7 +270,7 @@ test('item 6: anfitrião sai e avisa os convidados antes de fechar', async () =>
     host.start();
     await until(() => g.state);
     const kicked = waitFor(g, 'kicked', () => true);
-    host.leave();
+    host.leave({ closeRoom: true });
     const info = await kicked;
     assert.equal(info.msg, 'O anfitrião fechou a sala.');
     assert.equal(info.reason, 'closed');
