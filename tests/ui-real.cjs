@@ -151,6 +151,7 @@ async function play(browser, base, mapId, tag, dev) {
     } else await placeRegional();
     await myTurn('reinforce'); // rodada 2
     await page.waitForTimeout(1700);
+    if (await page.locator('#recap-close').isVisible().catch(() => false)) await page.click('#recap-close'); // o resumo cobre parte do mapa
     if ((await state()).owner[pick.from] === 'p1') {
       await tap(pick.from);
       await page.waitForSelector('#btn-place:not([disabled])');
