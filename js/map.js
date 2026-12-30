@@ -229,12 +229,13 @@ export function createMap(container, { geo, data, name = '' }) {
     const whole = Math.max(vbW / cw, vbH / ah);
     const beside = Math.max(vbW / Math.max(1, cw - px), vbH / ah);
     const stops = Object.values(T);
+    const least = ch < 500 ? 0.8 : 0.7; // iPhone deitado: ali cada px conta mais para o toque
     const free = (u, x, y) => {
       const r = BADGE_R * badgeFactor(1, u) + 4;
       return stops.every((s) => x + (s.x - landX) / u - r >= px || y + (s.y - midY) / u + r <= py);
     };
     for (let dx = 0; dx <= px; dx += 6) {
-      for (let u = whole; u <= beside / 0.8 + 1e-9; u *= 1.02) {
+      for (let u = whole; u <= beside / least + 1e-9; u *= 1.02) {
         // o desenho inteiro continua dentro da tela
         const x = clamp(cw / 2 + dx, (landX - vbX) / u, cw - (vbX + vbW - landX) / u);
         const y0 = t + vbH / u / 2;

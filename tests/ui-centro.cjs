@@ -9,6 +9,8 @@ const D = {
   ipad: { ...devices['iPad (gen 7)'] },
   'ipad-deitado': devices['iPad (gen 7) landscape'],
   'ipad-pro-deitado': { ...devices['iPad Pro 11 landscape'] },
+  'ipad-antigo-deitado': { ...devices['iPad (gen 7) landscape'], viewport: { width: 1024, height: 768 } },
+  'pc-baixo': { viewport: { width: 1366, height: 650 } },
   pc: { viewport: { width: 1366, height: 768 } },
   'pc-largo': { viewport: { width: 1920, height: 1080 } },
 };
@@ -34,10 +36,11 @@ const D = {
         const l = Math.min(...bs.map((r) => r.left)), r = Math.max(...bs.map((r) => r.right)), t = Math.min(...bs.map((q) => q.top)), bt = Math.max(...bs.map((q) => q.bottom));
         const P = document.getElementById('panel').getBoundingClientRect();
         const under = [...document.querySelectorAll('.cm-badge-ring')].filter((e) => { const q = e.getBoundingClientRect(); return q.right > P.left && q.left < P.right && q.bottom > P.top && q.top < P.bottom; }).length;
-        return { off: Math.round((l + r) / 2 - innerWidth / 2), l: Math.round(l), r: Math.round(r), h: Math.round(bt - t), vw: innerWidth, vh: innerHeight, panel: [P.left, P.top, P.right].map(Math.round), under };
+        const wide = document.getElementById('panel');
+        return { sobra: wide.scrollWidth - wide.clientWidth, off: Math.round((l + r) / 2 - innerWidth / 2), l: Math.round(l), r: Math.round(r), h: Math.round(bt - t), vw: innerWidth, vh: innerHeight, panel: [P.left, P.top, P.right].map(Math.round), under };
       });
       // iPhone deitado: os mapas largos podem fugir um pouco do meio para não ficarem miúdos
-      const ok = Math.abs(m.off) <= m.vw * (tag === 'iphone-deitado' ? 0.12 : 0.03) && !m.under;
+      const ok = Math.abs(m.off) <= m.vw * (tag === 'iphone-deitado' ? 0.12 : 0.03) && !m.under && m.sobra <= 0;
       if (!ok) bad++;
       console.log(ok ? 'ok    ' : 'FALHOU', tag, map, JSON.stringify(m));
       await p.screenshot({ path: path.join(SHOTS, `centro-${tag}-${map}.png`) });

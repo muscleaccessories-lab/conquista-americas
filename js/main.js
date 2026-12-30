@@ -760,7 +760,6 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     ui.closeSheet();
     destroyGame();
     game = ui.createGameScreen(root, {
-      viewBox: geo && geo.VIEWBOX,
       onReconnect: canReconnect() ? reconnectNow : null,
       onTakeOver: askTakeOver,
       talk: canTalk(),

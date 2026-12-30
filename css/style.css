@@ -518,6 +518,7 @@ h1, h2, h3, p { margin: 0; }
   left: 0; right: 0; bottom: 0;
   z-index: 10;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding: 12px calc(var(--sar) + 16px) calc(var(--sab) + 12px) calc(var(--sal) + 16px);
   background: var(--surface);
@@ -591,7 +592,7 @@ h1, h2, h3, p { margin: 0; }
 .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 
 /* Mesa de dados: três de cada lado, em pares. Ataque escuro, defesa cor de areia. */
-.panel-part { display: grid; gap: 10px; }
+.panel-part { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .panel-part:empty { display: none; }
 .board { --die: 42px; display: grid; gap: 4px; justify-items: center; padding: 10px 12px 8px; border-radius: 16px; background: var(--surface-2); }
 .board-grid { display: grid; grid-template-columns: 58px repeat(3, var(--die)) 40px; align-items: center; column-gap: 12px; row-gap: 3px; }
