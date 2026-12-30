@@ -13,6 +13,7 @@ import { regionInk } from './regions.js';
 import { createFx, confetti, reducedMotion } from './fx.js';
 import { createSound } from './sound.js';
 import { recap, logByTurn } from './recap.js';
+import { themePref, setTheme } from './theme.js';
 
 const K_NAME = 'conquista.nome';
 const K_LAST = 'conquista.ultimaSala';
@@ -158,6 +159,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       onBots: (n) => { if (n) saveName(n); showLocalSetup(true); },
       onResume: resumeRoom,
       onDismissResume: (r) => store.set(K_HIDE, r.code),
+      theme: themePref(),
+      onTheme: setTheme,
     });
   }
 
@@ -1381,6 +1384,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       fast,
       onSound: (v) => { sound.enabled = v; store.set(K_SOUND, v ? '1' : '0'); sound.play('place'); },
       onFast: (v) => { fast = v; store.set(K_FAST, v ? '1' : '0'); if (session.setFast) session.setFast(v); },
+      theme: themePref(),
+      onTheme: setTheme,
     }));
   }
 

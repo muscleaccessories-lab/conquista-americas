@@ -1,0 +1,68 @@
+/* Modo escuro: <html data-theme="dark"> (js/theme.js). Troca as cores; o desenho é o mesmo. */
+
+[data-theme='dark'] {
+  --bg: #101418;
+  --surface: #1a2027;
+  --surface-2: #252d36;
+  --ink: #eef1f4;
+  --ink-2: #b9c1cb;
+  --ink-3: #98a2ae;
+  --line: #2c353f;
+  --line-2: #414c59;
+  --accent: #55bcc4;
+  --accent-press: #7fd2d9;
+  --accent-soft: #17363b;
+  --accent-ink: #05262a;
+  --danger: #ff8d78;
+  --danger-press: #ffa896;
+  --danger-soft: #41201b;
+  --warn-ink: #f2c871;
+  --warn-soft: #35290f;
+  --warn-line: #5f4c1e;
+  --ok: #46c287;
+  --die-attack: #4a5f70;
+  --die-defense: #ecd6a3;
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 12px 32px rgba(0, 0, 0, 0.5);
+  color-scheme: dark;
+}
+
+[data-theme='dark'] .btn-danger { background: #c4412d; color: #fff; }
+[data-theme='dark'] .btn-danger:active:not(:disabled) { background: #a93624; }
+[data-theme='dark'] .seg[aria-checked='true'] { background: #43505d; box-shadow: var(--shadow-1), 0 0 0 1px rgba(255, 255, 255, 0.08); }
+[data-theme='dark'] .input-code::placeholder { color: #5b6673; }
+[data-theme='dark'] .dot { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.4); }
+[data-theme='dark'] .screen-game { background: #151d25; }
+[data-theme='dark'] .hud-panel { box-shadow: 0 -1px 0 var(--line), 0 -12px 32px rgba(0, 0, 0, 0.4); }
+@media (min-width: 700px) { [data-theme='dark'] .hud-panel { box-shadow: 0 0 0 1px var(--line), var(--shadow-2); } }
+@media (max-height: 500px) and (orientation: landscape) { [data-theme='dark'] .hud-panel { box-shadow: 0 0 0 1px var(--line), var(--shadow-2); } }
+[data-theme='dark'] .pair-mark.to-attack { color: #a9c0d1; }
+[data-theme='dark'] .pair-mark.to-defense { color: #e6bd66; }
+[data-theme='dark'] .odds.is-good strong { color: #62d49c; }
+[data-theme='dark'] .banner-card { background: rgba(26, 32, 39, 0.96); }
+[data-theme='dark'] .score-dot { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.28); }
+[data-theme='dark'] .fx-float { text-shadow: 0 0 3px #101418, 0 0 3px #101418, 0 1px 2px #101418, 0 0 6px #101418; }
+[data-theme='dark'] .sheet-backdrop.is-open { background: rgba(0, 0, 0, 0.58); }
+[data-theme='dark'] .card-coringa { color: #b9a8ea; }
+[data-theme='dark'] .card-sol { color: #ecb947; }
+[data-theme='dark'] .card-montanha { color: #97bfa8; }
+[data-theme='dark'] .card-onda { color: #82b8f0; }
+[data-theme='dark'] .mission-icon { color: var(--accent-ink); }
+[data-theme='dark'] .map-thumb { background: #131b23; }
+[data-theme='dark'] .map-thumb path { stroke: #0c1217; }
+[data-theme='dark'] .toast { background: #e9edf1; color: #15181d; }
+[data-theme='dark'] .toast-error { background: #c4412d; color: #fff; }
+[data-theme='dark'] .toast-event { background: var(--accent); color: var(--accent-ink); }
+[data-theme='dark'] .toast-chat { background: var(--surface-2); color: var(--ink); }
+
+/* Mapa: mar escuro; selos e plaquinhas continuam claros, como peças sobre a mesa. */
+[data-theme='dark'] .cm-map {
+  --cm-sea: #151d25;
+  --cm-grid: #2b3743;
+  --cm-link: #8395a7;
+  --cm-border: #e3e9ee;
+}
+[data-theme='dark'] .cm-region-link { stroke: #8395a7; }
+[data-theme='dark'] .cm-region-pill[fill='#ffffff'] { fill: #e9edf1; }
+[data-theme='dark'] .cm-badge-ring { fill: #f1f4f6; }
+[data-theme='dark'] .cm-badge-name { fill: #f4f7f9; stroke: rgba(12, 17, 22, 0.88); }

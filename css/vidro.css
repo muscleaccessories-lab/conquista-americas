@@ -86,11 +86,11 @@
 .vidro .sheet .btn-secondary:active:not(:disabled) { background: rgba(255, 255, 255, 0.95); }
 
 /* Textos coloridos mais escuros: por baixo pode passar qualquer cor de jogador. */
-.vidro .hud-top .hud-offline-text { color: #7d1b0f; }
-.vidro .hud-top .conn-text { color: #5e3c00; }
-.vidro .odds.is-good strong { color: #125a39; }
-.vidro .odds.is-bad strong { color: #8a2010; }
-.vidro .hud-panel .btn-ghost, .vidro .recap .btn-ghost, .vidro .hud-panel .big-num { color: #07494f; }
+.vidro:not([data-theme='dark']) .hud-top .hud-offline-text { color: #7d1b0f; }
+.vidro:not([data-theme='dark']) .hud-top .conn-text { color: #5e3c00; }
+.vidro:not([data-theme='dark']) .odds.is-good strong { color: #125a39; }
+.vidro:not([data-theme='dark']) .odds.is-bad strong { color: #8a2010; }
+.vidro:not([data-theme='dark']) .hud-panel .btn-ghost, .vidro:not([data-theme='dark']) .recap .btn-ghost, .vidro:not([data-theme='dark']) .hud-panel .big-num { color: #07494f; }
 
 /* iPhone deitado: pouco espaço, painel mais justo e sem encostar na barra. */
 @media (max-height: 500px) and (orientation: landscape) {
@@ -98,10 +98,49 @@
   .vidro .hud-panel { padding: 9px 12px; bottom: calc(var(--sab) + 8px); max-height: calc(100dvh - var(--sat) - var(--sab) - 76px); }
 }
 
+/* Vidro escuro */
+.vidro[data-theme='dark'] {
+  --vidro-liso: #1a2027;
+  --vidro-fundo: linear-gradient(160deg, rgba(30, 37, 45, 0.82), rgba(22, 28, 35, 0.77) 55%, rgba(26, 32, 39, 0.80));
+  --vidro-borda: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --vidro-sombra: 0 0 0 0.5px rgba(0, 0, 0, 0.6), 0 14px 34px rgba(0, 0, 0, 0.45);
+}
+.vidro[data-theme='dark'] .hud-top,
+.vidro[data-theme='dark'] .hud-panel,
+.vidro[data-theme='dark'] .recap,
+.vidro[data-theme='dark'] .sheet,
+.vidro[data-theme='dark'] .banner-card,
+.vidro[data-theme='dark'] .toast-chat {
+  --surface: rgba(255, 255, 255, 0.10);
+  --surface-2: rgba(255, 255, 255, 0.07);
+  --line: rgba(255, 255, 255, 0.10);
+  --line-2: rgba(255, 255, 255, 0.20);
+  --ink-2: #cfd6dd;
+  --ink-3: #bcc5cf;
+  background: var(--vidro-fundo);
+  box-shadow: var(--vidro-borda), var(--vidro-sombra);
+}
+.vidro[data-theme='dark'] .sheet { --vidro-fundo: linear-gradient(170deg, rgba(27, 34, 41, 0.90), rgba(22, 28, 35, 0.84)); }
+.vidro[data-theme='dark'] .sheet-backdrop.is-open { background: rgba(0, 0, 0, 0.42); }
+.vidro[data-theme='dark'] .hud-panel .btn-secondary,
+.vidro[data-theme='dark'] .sheet .btn-secondary {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.20), rgba(255, 255, 255, 0.09));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 2px 6px rgba(0, 0, 0, 0.25);
+}
+.vidro[data-theme='dark'] .hud-panel .btn-primary,
+.vidro[data-theme='dark'] .sheet .btn-primary {
+  background: linear-gradient(180deg, #67c8d0, #46aab2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 3px 10px rgba(0, 0, 0, 0.3);
+}
+.vidro[data-theme='dark'] .hud-panel .btn-secondary:active:not(:disabled),
+.vidro[data-theme='dark'] .sheet .btn-secondary:active:not(:disabled) { background: rgba(255, 255, 255, 0.26); }
+.vidro[data-theme='dark'] .hud-panel .btn-primary:active:not(:disabled),
+.vidro[data-theme='dark'] .sheet .btn-primary:active:not(:disabled) { background: var(--accent-press); }
+
 /* Quem pede menos transparência, ou navegador sem o efeito, recebe painéis lisos. */
 @media (prefers-reduced-transparency: reduce) {
-  .vidro .hud-top, .vidro .hud-panel, .vidro .recap, .vidro .sheet, .vidro .banner-card, .vidro .toast-chat { background: #fff; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .vidro .hud-top, .vidro .hud-panel, .vidro .recap, .vidro .sheet, .vidro .banner-card, .vidro .toast-chat { background: var(--vidro-liso, #fff) !important; -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .vidro .hud-top, .vidro .hud-panel, .vidro .recap, .vidro .sheet, .vidro .banner-card, .vidro .toast-chat { background: rgba(255, 255, 255, 0.96); }
+  .vidro .hud-top, .vidro .hud-panel, .vidro .recap, .vidro .sheet, .vidro .banner-card, .vidro .toast-chat { background: var(--vidro-liso, #fff) !important; }
 }

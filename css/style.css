@@ -845,7 +845,7 @@ h1, h2, h3, p { margin: 0; }
   position: absolute; top: 8px; right: 8px;
   display: grid; place-items: center;
   width: 22px; height: 22px; border-radius: 50%;
-  background: var(--accent); color: #fff;
+  background: var(--accent); color: var(--accent-ink);
   opacity: 0; transform: scale(0.6);
   transition: opacity 120ms, transform 120ms var(--ease);
 }
@@ -1080,3 +1080,12 @@ div.next-match, .next-match > summary { display: grid; gap: 4px; padding: 14px 1
 .sheet-menu .setting { padding-right: 14px; }
 .sheet-menu .setting > .segmented { flex: 0 1 168px; min-width: 0; }
 .sheet-menu .setting .seg { padding-inline: 8px; }
+/* Três opções na linha: mais larga e com menos folga por dentro. */
+#set-theme .segmented { flex: 0 1 220px; min-width: 0; gap: 2px; padding: 3px; }
+#set-theme .seg { padding-inline: 4px; }
+@media (max-width: 350px) {
+  .setting .list-icon { display: none; }
+  .setting .seg, .sheet-menu .setting .seg { padding-inline: 4px; font-size: 14px; }
+  .sheet-menu .setting > .segmented { flex-basis: 150px; }
+  #set-theme .segmented { flex-basis: 172px; }
+}

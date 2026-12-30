@@ -62,6 +62,7 @@ const ICONS = {
   map: `<svg ${S} viewBox="0 0 24 24"><path d="M4 6.5l5-2 6 2 5-2v13l-5 2-6-2-5 2zM9 4.5v13M15 6.5v13"/></svg>`,
   book: `<svg ${S} viewBox="0 0 24 24"><path d="M12 6.5C10 5 7.5 4.5 4 4.5v13.5c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4.5c-3.5 0-6 .5-8 2zM12 6.5V20"/></svg>`,
   clock: `<svg ${S} viewBox="0 0 24 24"><circle cx="12" cy="12.5" r="8"/><path d="M12 8v4.5l3 1.8"/></svg>`,
+  moon: `<svg ${S} viewBox="0 0 24 24"><path d="M19.5 14.2A8 8 0 0 1 9.8 4.5a8 8 0 1 0 9.7 9.7z"/></svg>`,
   bolt: `<svg ${S} viewBox="0 0 24 24"><path d="M13 3 5.5 13.5H12L11 21l7.5-10.5H12z"/></svg>`,
   restart: `<svg ${S} viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4h4"/></svg>`,
 };
@@ -410,7 +411,7 @@ export function sheetIsOpen(cls) {
 /* Tela: Início                                                        */
 /* ------------------------------------------------------------------ */
 
-export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin, onLocal, onBots, onResume, onDismissResume, onRules }) {
+export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin, onLocal, onBots, onResume, onDismissResume, onRules, theme, onTheme }) {
   const nameInput = h('input', {
     id: 'home-name', class: 'input', type: 'text', maxlength: '16', autocomplete: 'nickname',
     autocapitalize: 'words', spellcheck: 'false', placeholder: 'Como quer ser chamado', value: name || '',
@@ -466,6 +467,7 @@ export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin,
           row('device', 'Jogar neste aparelho', 'De 2 a 6 pessoas passando o mesmo aparelho', () => onLocal(getName()), 'btn-local'),
           row('chip', 'Contra o computador', 'Você contra 1 a 5 adversários automáticos', () => onBots(getName()), 'btn-bots'),
           row('book', 'Como jogar', 'As regras em dois minutos', onRules, 'btn-rules'))),
+      onTheme ? h('div', { class: 'list' }, themeSetting(theme, onTheme)) : null,
       h('p', { class: 'home-foot' }, `Jogo original. ${maps.length > 1 ? 'Mapas' : 'Mapa'}: ${maps.map((m) => m.name).join(', ')}.`))));
 }
 
@@ -1378,7 +1380,13 @@ export function chatToast({ name, color, text, react }) {
   t.replaceChildren(dot(color, 'dot'), h('span', { class: 'chat-toast-text' }, h('strong', null, name), ' ', h('span', { class: react ? 'chat-toast-react' : '' }, react || text)));
 }
 
-export function menuSheet({ items, sound, fast, onSound, onFast }) {
+// Aparência: automática (segue o aparelho), clara ou escura.
+function themeSetting(theme, onTheme) {
+  return h('div', { class: 'setting', id: 'set-theme' }, h('span', { class: 'list-icon' }, icon('moon')), h('span', { class: 'list-title' }, 'Tema'),
+    segmented('Tema', [{ value: 'auto', label: 'Auto' }, { value: 'light', label: 'Claro' }, { value: 'dark', label: 'Escuro' }], theme, onTheme));
+}
+
+export function menuSheet({ items, sound, fast, onSound, onFast, theme, onTheme }) {
   const toggle = h('button', { type: 'button', role: 'switch', class: 'switch', id: 'menu-sound', 'aria-checked': String(sound), 'aria-label': 'Som', onClick: () => {
     const v = toggle.getAttribute('aria-checked') !== 'true';
     toggle.setAttribute('aria-checked', String(v));
@@ -1389,7 +1397,8 @@ export function menuSheet({ items, sound, fast, onSound, onFast }) {
     content: h('div', { class: 'stack' }, h('div', { class: 'list' },
       h('div', { class: 'setting' }, h('span', { class: 'list-icon' }, icon('sound')), h('span', { class: 'list-title' }, 'Som'), toggle),
       h('div', { class: 'setting' }, h('span', { class: 'list-icon' }, icon('bolt')), h('span', { class: 'list-title' }, 'Velocidade'),
-        segmented('Velocidade', [{ value: 'normal', label: 'Normal' }, { value: 'fast', label: 'Rápida' }], fast ? 'fast' : 'normal', (v) => onFast(v === 'fast')))),
+        segmented('Velocidade', [{ value: 'normal', label: 'Normal' }, { value: 'fast', label: 'Rápida' }], fast ? 'fast' : 'normal', (v) => onFast(v === 'fast'))),
+      onTheme ? themeSetting(theme, onTheme) : null),
     h('div', { class: 'list' }, items.map((it) => h('button', { type: 'button', class: `list-row${it.danger ? ' is-danger' : ''}`, onClick: it.onClick, id: it.id },
       h('span', { class: 'list-icon' }, icon(it.icon)),
       h('span', { class: 'list-text' }, h('span', { class: 'list-title' }, it.label), it.desc ? h('span', { class: 'list-desc' }, it.desc) : null))))),
