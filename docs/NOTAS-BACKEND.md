@@ -40,3 +40,9 @@ Decisões tomadas onde a SPEC era omissa ou ambígua:
 13. **Entre partidas:** com a partida em `over`, `setMap`, `setTurnLimit` e `setMode` voltam a valer; `start()` usa a escolha nova.
 14. **Objetivo trocado:** quando outro elimina o alvo, a missão nova leva `lostTarget` (nome do alvo). Não há evento, porque eventos vão para todos; a missão só vai para o dono.
 15. **Testes de tela:** `node tests/ui-e2e.cjs` (regras reais, rede e mapa falsos; `SO=paisagem` roda um fluxo só), `node tests/ui-real.cjs [mapa] [aparelho]` (tudo real, 4 mapas em iPhone, iPad e PC) e `node tests/map-demo.mjs` (gestos e toque em todos os mapas).
+
+## Entrada nas salas (30/dez)
+- O TURN gratuito embutido no PeerJS foi desligado pelos mantenedores; sem ele, redes diferentes (4G, roteador fechado) não se conectavam.
+- `createRoomTransport` (net.js) tenta a conexão direta e, em 2,5 s ou no primeiro erro, também o caminho reserva (`js/relay.js`): MQTT via WebSocket em servidores públicos, com o conteúdo cifrado. Fica a primeira que abrir.
+- Anfitrião que sai do navegador some do servidor de salas; ao voltar, registra a sala de novo (`wake`). O convidado insiste por até 75 s.
+- Teste pela internet de verdade: `node tests/net-real.cjs direto|reserva|fora [url]`.

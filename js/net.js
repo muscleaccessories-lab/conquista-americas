@@ -4,6 +4,7 @@
 
 import { createGame, applyAction, redactFor, botAction, validRng, STATE_VERSION } from './engine.js';
 import { MAPS } from './maps/index.js';
+import { createRelayTransport } from './relay.js';
 
 export const PEER_PREFIX = 'conquista-americas-v2-';
 export const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // sem I e O (e sem dígitos)
@@ -204,6 +205,10 @@ function wrapPeerConn(c, onClosed) {
   };
 }
 
+// O servidor gratuito de retransmissão que vem embutido no PeerJS foi desligado; aqui fica só a
+// descoberta de endereço. Quem não consegue conexão direta entra pelo caminho reserva (relay.js).
+const ICE = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }] };
+
 export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } = {}) {
   const Peer = globalThis.Peer;
   if (typeof Peer !== 'function') {
@@ -218,6 +223,7 @@ export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } 
         let retryTimer = null;
         let checkTimer = null;
         let attempt = 0;
+        let waking = false;
         // Depois de aberta, qualquer queda (servidor fora, 'unavailable-id' ao reconectar,
         // peer destruído) vira nova tentativa com espera crescente: 2 s, 4 s, 8 s… até 30 s.
         const scheduleRetry = () => {
@@ -240,7 +246,7 @@ export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } 
           }, wait);
         };
         function make() {
-          const p = new Peer(id, { debug: 1 });
+          const p = new Peer(id, { debug: 1, config: ICE });
           peer = p;
           p.on('open', () => {
             if (p !== peer || closed) return;
@@ -250,6 +256,23 @@ export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } 
             if (opened) return;
             opened = true;
             resolve({
+              // Página voltou do segundo plano: o servidor já pode ter esquecido a sala, sem o
+              // navegador perceber. Registra de novo na hora (as conexões abertas continuam).
+              wake() {
+                if (closed) return;
+                clearTimeout(retryTimer);
+                clearTimeout(checkTimer);
+                retryTimer = null;
+                attempt = 0;
+                if (!peer || peer.destroyed) { make(); return; }
+                waking = true;
+                try {
+                  if (!peer.disconnected) peer.disconnect();
+                  peer.reconnect();
+                  checkTimer = setTimeout(() => { if (!closed && !(peer && peer.open)) scheduleRetry(); }, 5000);
+                } catch { waking = false; scheduleRetry(); }
+                waking = false;
+              },
               close() {
                 closed = true;
                 clearTimeout(retryTimer);
@@ -261,7 +284,7 @@ export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } 
           p.on('connection', (c) => {
             c.on('open', () => { if (!closed) onConnection(wrapPeerConn(c)); });
           });
-          p.on('disconnected', () => { if (p === peer && opened && !closed) scheduleRetry(); });
+          p.on('disconnected', () => { if (p === peer && opened && !closed && !waking) scheduleRetry(); });
           p.on('close', () => { if (p === peer && opened && !closed) scheduleRetry(); });
           p.on('error', (err) => {
             if (p !== peer || closed) return;
@@ -284,7 +307,7 @@ export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } 
     },
     connect(id) {
       return new Promise((resolve, reject) => {
-        const peer = new Peer({ debug: 1 });
+        const peer = new Peer({ debug: 1, config: ICE });
         let done = false;
         const finish = (fn, v) => { if (!done) { done = true; clearTimeout(timer); fn(v); } };
         const timer = setTimeout(() => {
@@ -301,6 +324,79 @@ export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } 
             ? 'Sala não encontrada. Confira o código.'
             : 'Não foi possível conectar. Verifique a internet.'), { code: err.type }));
         });
+      });
+    },
+  };
+}
+
+// Conexão direta (PeerJS) com o caminho reserva por trás.
+export function createRoomTransport({ p2p, relay = createRelayTransport(), relayDelayMs = 2500, p2pWaitMs = 6000, p2pRetryMs = 20_000 } = {}) {
+  let direct = p2p;
+  if (direct === undefined) {
+    try { direct = createPeerTransport(); } catch (e) { if (!relay.usable) throw e; direct = null; }
+  }
+  return {
+    listen(id, { onConnection, onStatus = () => {} }) {
+      const up = { direct: false, relay: false };
+      let last = null;
+      let closed = false;
+      let peer = null;
+      let retry = null;
+      const mark = (k) => (s) => {
+        up[k] = s === 'online';
+        const now = up.direct || up.relay ? 'online' : 'reconectando';
+        if (!closed && now !== last) { last = now; onStatus(now); }
+      };
+      const spare = relay.listen(id, { onConnection, onStatus: mark('relay') });
+      const listenDirect = () => direct.listen(id, { onConnection, onStatus: mark('direct') }).then((l) => {
+        if (closed) l.close();
+        else { peer = l; mark('direct')('online'); }
+      });
+      const later = () => { if (!closed) retry = setTimeout(() => listenDirect().catch(later), p2pRetryMs); };
+      const handle = {
+        wake() { if (peer && peer.wake) peer.wake(); spare.wake(); },
+        close() { closed = true; clearTimeout(retry); if (peer) peer.close(); spare.close(); },
+      };
+      return new Promise((resolve, reject) => {
+        let timer = null;
+        let settled = false; // a sala já abriu: daqui em diante nada mais a fecha
+        const ok = () => { clearTimeout(timer); settled = true; resolve(handle); };
+        const limit = (err) => { timer = setTimeout(() => { handle.close(); reject(err); }, 10_000); spare.ready.then(ok); };
+        if (!direct) { limit(new Error('Não foi possível conectar ao servidor de salas.')); return; }
+        // Servidor de salas lento: abre pelo reserva e a conexão direta entra depois.
+        const slow = setTimeout(() => spare.ready.then(ok), p2pWaitMs);
+        listenDirect().then(() => { clearTimeout(slow); ok(); }, (e) => {
+          clearTimeout(slow);
+          if (e.code === 'unavailable-id' && !settled) { handle.close(); reject(e); return; }
+          later();
+          if (!settled) limit(e);
+        });
+      });
+    },
+    // Tenta direto; se não der logo, tenta também pelo reserva. Fica a primeira que abrir.
+    connect(id) {
+      return new Promise((resolve, reject) => {
+        let done = false;
+        let left = direct ? 2 : 1;
+        let firstErr = null;
+        let started = false;
+        let timer = null;
+        const win = (c) => { if (done) { c.close(); return; } done = true; clearTimeout(timer); resolve(c); };
+        const lose = (e) => {
+          left -= 1;
+          // 'sala não encontrada' explica melhor do que um erro genérico de rede
+          if (!firstErr || e.code === 'peer-unavailable') firstErr = e;
+          if (!left && !done) { done = true; reject(firstErr); }
+        };
+        const startSpare = () => {
+          clearTimeout(timer);
+          if (started || done) return;
+          started = true;
+          relay.connect(id, { cancelled: () => done }).then(win, lose);
+        };
+        if (!direct) { startSpare(); return; }
+        timer = setTimeout(startSpare, relayDelayMs);
+        direct.connect(id).then(win, (e) => { lose(e); startSpare(); });
       });
     },
   };
@@ -443,7 +539,7 @@ const withDeadline = (state, left) => {
 
 export async function createHost({ name, resume = true, transport, botDelay = BOT_DELAY, limits } = {}) {
   const lim = { ...DEFAULT_LIMITS, ...(limits || {}) };
-  const t = transport || createPeerTransport();
+  const t = transport || createRoomTransport();
   const ev = createEmitter();
   const saved = resume ? store.get(STORE_HOST) : null;
   const canResume = usableSave(saved) && !(saved.full && saved.full.turn.phase === 'over');
@@ -458,6 +554,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   const conns = new Set(); // { conn, pid, lastSeen }
   let session = null;
   let closing = false; // leave() já foi chamado
+  let accepting = false; // só depois de a sala (e a partida retomada) estar montada; antes, o convidado tenta de novo
   let fast = false;
   let status = 'conectando';
   function setStatus(s) {
@@ -529,7 +626,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   }
 
   function onConnection(conn) {
-    if (closing) { conn.close(); return; }
+    if (closing || !accepting) { conn.close(); return; }
     if (conns.size >= lim.maxConns) {
       conn.send({ t: 'err', msg: 'A sala está cheia.' });
       setTimeout(() => conn.close(), 300);
@@ -646,6 +743,20 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     }
   }, PING_MS);
   if (heartbeat.unref) heartbeat.unref();
+
+  // No iPhone, sair do navegador (para mandar o convite, por exemplo) derruba a sala no servidor.
+  // Ao voltar, ela é registrada de novo na hora, para quem está esperando conseguir entrar.
+  let awayAt = null;
+  const onPresence = (e) => {
+    const d = globalThis.document;
+    if (d && d.visibilityState === 'hidden') { if (awayAt == null) awayAt = Date.now(); return; }
+    const away = awayAt == null ? 0 : Date.now() - awayAt;
+    awayAt = null;
+    if (!closing && listener && listener.wake && (away > 2000 || (e && (e.type === 'online' || e.persisted)))) listener.wake();
+  };
+  const presence = [[globalThis.document, 'visibilitychange'], [globalThis, 'pageshow'], [globalThis, 'online']]
+    .filter(([o]) => o && typeof o.addEventListener === 'function');
+  presence.forEach(([o, n]) => o.addEventListener(n, onPresence));
 
   const playing = () => !!runner && runner.full.turn.phase !== 'over';
   const hostOnly = (fn) => (...args) => {
@@ -764,6 +875,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       if (closing) return;
       closing = true;
       clearInterval(heartbeat);
+      presence.forEach(([o, n]) => o.removeEventListener(n, onPresence));
       if (runner) runner.stop();
       // Avisa todos antes de fechar (o aviso precisa de um instante para sair).
       const list = [...conns];
@@ -784,18 +896,20 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     runner.scheduleBot();
   }
   save();
+  accepting = true;
   return session;
 }
 
 // ---------- convidado ----------
 
-export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = RECONNECT_WINDOW_MS } = {}) {
+export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = RECONNECT_WINDOW_MS, waitMs = 0, onWaiting = () => {}, cancelled = () => false } = {}) {
   const code = normalizeCode(rawCode);
   if (!code) throw new Error('Código inválido. São 5 letras.');
-  const t = transport || createPeerTransport();
+  const t = transport || createRoomTransport();
   const ev = createEmitter();
 
   const savedGuest = store.get(STORE_GUEST);
+  const hadSeat = !!(savedGuest && savedGuest.code === code && savedGuest.token);
   const token = savedGuest && savedGuest.code === code && savedGuest.token ? savedGuest.token : randomToken();
   const myName = cleanName(name, savedGuest && savedGuest.name) || 'Jogador';
   // O token só é gravado depois do 'welcome' (não apaga o lugar guardado de outra sala
@@ -874,6 +988,7 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   // Conecta e faz o "hello"; resolve quando chega o welcome.
   async function connectOnce() {
     const c = await t.connect(PEER_PREFIX + code);
+    if (cancelled()) { c.close(); throw new Error('Entrada cancelada.'); } // nem se apresenta: não mexe no lugar guardado
     return new Promise((resolve, reject) => {
       let welcomed = false;
       const timer = setTimeout(() => { reject(new Error('A sala não respondeu.')); c.close(); }, 10000);
@@ -989,7 +1104,17 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
   }
 
   try {
-    conn = await connectOnce();
+    // A sala pode estar fora por um instante (anfitrião no WhatsApp mandando o convite): insiste.
+    const started = Date.now();
+    for (;;) {
+      try { conn = await connectOnce(); break; } catch (e) {
+        if (e.fatal || cancelled() || Date.now() - started > waitMs) throw e;
+        onWaiting(e);
+        await sleep(1500);
+        if (cancelled()) throw e;
+      }
+    }
+    if (cancelled()) { conn.send({ t: 'bye' }); const c = conn; setTimeout(() => c.close(), 200); conn = null; if (!hadSeat) forget(); throw new Error('Entrada cancelada.'); }
   } catch (e) {
     left = true;
     clearInterval(watchdog);

@@ -152,21 +152,35 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     });
   }
 
+  const JOIN_WAIT_MS = 75_000;
+  let attempt = 0; // editar o código, voltar ou abrir outro convite cancela a espera pela sala
+
   function showJoin(code) {
     screen = 'join';
+    attempt += 1;
     ui.renderJoin(root, {
       code,
       name,
       onName: saveName,
-      onBack: () => { clearHash(); showHome(); },
-      onSubmit: async ({ code: c, name: n }, { busy, fail }) => {
+      onBack: () => { attempt += 1; clearHash(); showHome(); },
+      onEdit: () => { attempt += 1; },
+      onSubmit: async ({ code: c, name: n }, { busy, fail, note }) => {
+        attempt += 1;
+        const mine = attempt;
         saveName(n);
         busy(true);
         try {
-          const s = await net.joinRoom(c, { name: n });
+          const s = await net.joinRoom(c, {
+            name: n,
+            waitMs: JOIN_WAIT_MS,
+            cancelled: () => mine !== attempt,
+            onWaiting: () => { if (mine === attempt) note(`Ainda não achei a sala ${c}. Confira o código e peça para quem criou a sala deixar o jogo aberto na tela. Continuo tentando.`); },
+          });
+          if (mine !== attempt) { s.leave(); return; }
           clearHash();
           enterOnline(s, n);
         } catch (e) {
+          if (mine !== attempt) return;
           busy(false);
           fail(errMsg(e, 'Não foi possível entrar. Confira o código e a internet.'));
         }
@@ -212,7 +226,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       // createHost({ resume: true }) reabre a sala salva com o mesmo código e partida.
       const s = r.isHost
         ? await net.createHost({ name: r.name || name, resume: true })
-        : await net.joinRoom(r.code, { name: r.name || name });
+        : await net.joinRoom(r.code, { name: r.name || name, waitMs: 15_000 });
       enterOnline(s, r.name || name);
     } catch (e) {
       // Só esquece a sala se o anfitrião recusou de vez. Falha de rede mantém o lugar e a partida salvos.

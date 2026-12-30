@@ -472,7 +472,7 @@ export function renderHome(root, { name, resume, maps, onName, onCreate, onJoin,
 /* Tela: Entrar com código                                             */
 /* ------------------------------------------------------------------ */
 
-export function renderJoin(root, { code = '', name = '', onBack, onSubmit, onName }) {
+export function renderJoin(root, { code = '', name = '', onBack, onSubmit, onName, onEdit = () => {} }) {
   const clean = (s) => s.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
   const codeInput = h('input', {
     id: 'join-code', class: 'input input-code', type: 'text', inputmode: 'text', maxlength: '5',
@@ -490,6 +490,8 @@ export function renderJoin(root, { code = '', name = '', onBack, onSubmit, onNam
   codeInput.addEventListener('input', () => {
     const c = clean(codeInput.value);
     if (c !== codeInput.value) codeInput.value = c;
+    onEdit(); // mexeu no código: para de procurar o anterior
+    setBusy(submit, false, 'Entrar na sala');
     codeInput.classList.remove('is-invalid');
     hint.classList.remove('is-error');
     hint.textContent = 'O código tem 5 letras e aparece na tela de quem criou a sala.';
@@ -508,6 +510,7 @@ export function renderJoin(root, { code = '', name = '', onBack, onSubmit, onNam
     if (!n) return fail('Digite seu nome.', nameInput);
     onSubmit({ code: c, name: n }, {
       busy: (b) => setBusy(submit, b, b ? 'Conectando…' : 'Entrar na sala'),
+      note: (msg) => { hint.classList.remove('is-error'); hint.textContent = msg; },
       fail,
     });
   });
@@ -646,6 +649,7 @@ export function renderLobby(root, h0) {
         h('p', { class: 'invite-label' }, 'Código da sala'),
         codeEl,
         h('p', { class: 'invite-help' }, 'Mande o link para quem vai jogar. Quem abrir entra direto nesta sala.'),
+        h('p', { class: 'invite-help', id: 'invite-keep' }, 'Deixe o jogo aberto na tela. Se você trocar de aplicativo, a sala pausa e volta quando você voltar.'),
         h('div', { class: 'invite-actions' },
           button('Copiar link', onCopy, { variant: 'secondary', iconName: 'copy', attrs: { id: 'btn-copy' } }),
           canShare ? button('Compartilhar', onShare, { variant: 'secondary', iconName: 'share', attrs: { id: 'btn-share' } }) : null),
