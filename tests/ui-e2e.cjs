@@ -141,7 +141,31 @@ async function hostFlow(browser, base, dev, tag) {
   await tapTerr(page, m2[0]);
   await page.waitForSelector('#btn-all');
   await page.click('#btn-all');
+  // rodada 1 não tem ataque: o reforço leva direto ao movimento
+  await myTurn(page, 'move');
+  check((await st(page)).turn.round === 1, 'rodada 1: reforço vai direto ao movimento');
+  check(await page.locator('#btn-attack, #btn-end-attack').count() === 0, 'rodada 1 sem botões de ataque');
+  await page.click('#btn-end-turn');
+  await waitFor(page, () => window.__app.state.players[window.__app.state.turn.idx].id !== 'p1');
+  // toque no mar fora da vez: nenhum aviso "null · 0 exércitos"
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+  await page.evaluate(() => document.querySelector('.stub-map').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+  await page.waitForTimeout(150);
+  check(await page.locator('.toast').count() === 0, 'toque no mar não gera aviso');
+
+  // rodada 2: reforço com toques rápidos (mais toques do que exércitos) e depois ataque
+  await myTurn(page, 'reinforce');
+  s = await st(page);
+  check(s.turn.round === 2, 'rodada 2 começa no reforço');
+  const m3 = Object.keys(s.owner).filter((t) => s.owner[t] === 'p1');
+  await page.evaluate(() => document.querySelectorAll('.toast').forEach((t) => t.remove()));
+  await page.evaluate(({ t, n }) => {
+    const el = document.querySelector(`[data-terr="${t}"]`);
+    for (let i = 0; i < n; i++) el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  }, { t: m3[0], n: s.turn.toPlace + 4 });
   await myTurn(page, 'attack');
+  await page.waitForTimeout(200);
+  check(await page.locator('.toast-error').count() === 0, 'toques rápidos no reforço não geram rajada de erros');
   await shot(page, `${tag}-07-ataque-origem`);
 
   // prepara um ataque garantido para ver ocupação
@@ -170,6 +194,11 @@ async function hostFlow(browser, base, dev, tag) {
     return null;
   });
   await page.evaluate(({ from, to }) => window.__app.session.__patch((f) => { f.armies[from] = 9; f.armies[to] = 3; }), plan);
+  await tapTerr(page, plan.from);
+  await page.waitForSelector('.route');
+  await page.evaluate(() => document.querySelector('.stub-map').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+  await waitFor(page, () => !window.__app.selection.from);
+  check(await page.locator('.toast').count() === 0, 'toque no mar só limpa a seleção');
   await tapTerr(page, plan.from);
   await page.waitForSelector('.route');
   await shot(page, `${tag}-08-ataque-alvos`);
@@ -290,10 +319,29 @@ async function guestFlow(browser, base, dev, tag) {
   await page.waitForSelector('.screen-lobby');
   await shot(page, `${tag}-32-sala-convidado`);
   check(await page.locator('#btn-start').count() === 0, 'convidado não vê Começar');
+  await page.evaluate(() => window.__app.session.__emit('status', 'offline'));
+  await page.waitForSelector('#btn-reconnect-lobby:visible');
+  await page.click('#btn-reconnect-lobby');
+  await page.waitForSelector('#btn-reconnect-lobby', { state: 'hidden' });
+  check((await page.evaluate(() => window.__app.session.__reconnects)) === 1, 'Reconectar na sala de espera');
+  await page.evaluate(() => { window.__app.session.__reconnects = 0; });
   await page.evaluate(() => { window.__STUB_DELAY = 60; window.__app.session.__start(); });
   await page.waitForSelector('.screen-game');
   await page.waitForSelector('.panel-wait, .panel-place');
   await shot(page, `${tag}-33-jogo-convidado`);
+  // sem conexão por muito tempo: aparece o botão Reconectar no HUD
+  check(await page.locator('#btn-reconnect:visible').count() === 0, 'sem botão Reconectar quando conectado');
+  await page.evaluate(() => window.__app.session.__emit('status', 'offline'));
+  await page.waitForSelector('#btn-reconnect:visible');
+  await shot(page, `${tag}-34-sem-conexao`);
+  await page.click('#btn-reconnect');
+  await page.waitForSelector('#btn-reconnect', { state: 'hidden' });
+  check((await page.evaluate(() => window.__app.session.__reconnects)) === 1, 'Reconectar chama session.reconnect()');
+  // removido pelo anfitrião / sala fechada: volta ao início com aviso
+  await page.evaluate(() => window.__app.session.__emit('kicked', { msg: 'O anfitrião fechou a sala.', reason: 'closed' }));
+  await page.waitForSelector('.screen-home');
+  await page.waitForSelector('.toast:has-text("O anfitrião fechou a sala.")');
+  check(true, 'sala fechada leva o convidado ao início');
   await ctx.close();
 }
 

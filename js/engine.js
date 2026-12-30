@@ -273,10 +273,11 @@ export function applyAction(input, playerId, action) {
   if (input.turn.phase === 'over') fail('A partida já terminou.');
   const cur = currentPlayer(input);
   if (!cur || cur.id !== playerId) fail('Não é a sua vez.');
-  if (!action || typeof action.type !== 'string') fail('Ação inválida.');
+  if (!isPlainObject(action) || typeof action.type !== 'string') fail('Ação inválida.');
 
-  const handler = HANDLERS[action.type];
-  if (!handler) fail('Ação desconhecida.');
+  // Só tipos próprios da tabela (nada de 'constructor', 'toString' etc. herdados).
+  const handler = Object.hasOwn(HANDLERS, action.type) ? HANDLERS[action.type] : null;
+  if (typeof handler !== 'function') fail('Ação desconhecida.');
 
   const state = structuredClone(input);
   state.seq += 1;
@@ -291,6 +292,12 @@ export function applyAction(input, playerId, action) {
   delete state._events;
   delete state._turnEvent;
   return { state, events };
+}
+
+function isPlainObject(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
 }
 
 const HANDLERS = {

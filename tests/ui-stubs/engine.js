@@ -90,7 +90,7 @@ export function applyAction(input, pid, a) {
       s.armies[a.terr] += n; t.toPlace -= n;
       log(s, `${cur.name} colocou ${n} em ${tName(a.terr)}.`);
       if (t.toPlace === 0) {
-        if (t.phase === 'reinforce') t.phase = 'attack';
+        if (t.phase === 'reinforce') t.phase = t.round <= 1 ? 'move' : 'attack'; // rodada 1: sem ataques
         else if (t.idx === s.players.length - 1) { t.round = 1; beginTurn(s, 0, ev); }
         else { t.idx += 1; t.toPlace = SETUP_ARMIES[s.players.length]; ev.push({ type: 'turn', who: s.players[t.idx].id }); }
       }
@@ -108,6 +108,7 @@ export function applyAction(input, pid, a) {
       break;
     }
     case 'attack': {
+      if (t.round <= 1 && t.phase === 'move') throw new Error('Na primeira rodada não há ataques: só reforço e movimento.');
       if (t.phase !== 'attack') throw new Error('Agora não é hora de atacar.');
       if (!attackTargets(s, a.from).includes(a.to) || s.owner[a.from] !== pid) throw new Error('Ataque inválido.');
       do {

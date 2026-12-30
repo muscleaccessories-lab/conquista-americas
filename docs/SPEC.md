@@ -20,7 +20,7 @@ tests/*.test.mjs    node --test (Back-end + Revisão)
 tools/              scripts de geração (Gráficos)
 ```
 
-Tudo ES modules nativos, sem bundler, sem frameworks. Bibliotecas externas só via CDN pinada (PeerJS 1.5.4 em https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js, carregada por <script> clássico em index.html, expõe window.Peer).
+Tudo ES modules nativos, sem bundler, sem frameworks. Bibliotecas externas ficam copiadas no projeto, com versão fixa (PeerJS 1.5.4 em js/vendor/peerjs-1.5.4.min.js, igual ao dist/peerjs.min.js do pacote npm, carregada por <script> clássico em index.html, expõe window.Peer). Sem fontes externas: pilha de fontes do sistema.
 Alvo: Safari iOS 16+ (iPhone 390x844 e iPad 820x1180), retrato e paisagem. Alvos de toque >= 44px. Sem hover-only.
 
 ## Dados do mapa (js/map-data.js)

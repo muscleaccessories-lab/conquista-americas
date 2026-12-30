@@ -65,6 +65,13 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   let phaseKey = null;
   let autoCardsKey = null;
   let chain = Promise.resolve();
+  let gen = 0; // muda a cada troca de sessão: estados de sessões antigas são ignorados
+  let roomSaved = false; // K_LAST gravado para a partida atual
+  // Reforço: exércitos já enviados e ainda não refletidos no estado (toques rápidos).
+  let placeQ = [];
+  let placeSeq = null;
+  let placeKey = null;
+  let lastErr = { msg: null, at: 0 };
 
   /* ---------------- navegação ---------------- */
 
@@ -183,12 +190,14 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     } catch (e) {
       store.set(K_LAST, null);
       if (r.isHost) safe(() => net.clearSavedHostGame && net.clearSavedHostGame());
+      else safe(() => net.clearLastRoom && net.clearLastRoom());
       showHome();
       ui.toast(errMsg(e, 'Essa sala não está mais disponível.'), 'error');
     }
   }
 
-  function resetGameState() {
+  // Estado da interação de uma partida (não mexe na fila de estados).
+  function resetPlayState() {
     shown = null;
     sel = { from: null, to: null, last: null };
     dice = 3;
@@ -198,28 +207,60 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     turnKey = null;
     phaseKey = null;
     autoCardsKey = null;
+    placeQ = [];
+    placeSeq = null;
+    placeKey = null;
+  }
+
+  function resetGameState() {
+    resetPlayState();
     chain = Promise.resolve();
+  }
+
+  function rememberRoom() {
+    if (kind !== 'online' || !session || !session.code) return;
+    roomSaved = true;
+    store.set(K_LAST, JSON.stringify({ code: session.code, isHost: !!session.isHost, name: session.__name || name, ts: Date.now() }));
   }
 
   function attach(s, k) {
     session = s;
     kind = k;
+    gen += 1;
+    roomSaved = false;
     status = k === 'online' ? (s.status || 'online') : null;
     resetGameState();
     s.on('lobby', () => { if (session === s && screen === 'lobby') updateLobby(); });
     s.on('state', (st, events) => { if (session === s) onState(st, events || []); });
-    s.on('error', (msg) => { if (session === s) ui.toast(errMsg(msg, 'Ação não permitida.'), 'error'); });
+    s.on('error', (msg) => {
+      if (session !== s) return;
+      if (placeQ.length) placeQ.shift(); // um envio de reforço pode ter sido recusado
+      const text = errMsg(msg, 'Ação não permitida.');
+      const now = Date.now();
+      if (text === lastErr.msg && now - lastErr.at < 1500) return; // sem rajada do mesmo erro
+      lastErr = { msg: text, at: now };
+      ui.toast(text, 'error');
+    });
     s.on('status', (x) => {
       if (session !== s) return;
       status = x;
       if (game) game.setStatus(kind === 'online' ? x : null);
       if (screen === 'lobby') updateLobby();
     });
+    // Removido pelo anfitrião, sala fechada ou aberta em outra aba: volta ao início.
+    s.on('kicked', (info) => {
+      if (session !== s) return;
+      const reason = info && info.reason;
+      teardown({ keepRoom: reason === 'replaced' });
+      showHome();
+      ui.toast(errMsg(info && info.msg, 'Você saiu da sala.'), 'error', 4200);
+    });
   }
 
   function enterOnline(s, n) {
+    s.__name = n;
     attach(s, 'online');
-    store.set(K_LAST, JSON.stringify({ code: s.code, isHost: !!s.isHost, name: n, ts: Date.now() }));
+    rememberRoom();
     if (s.state) onState(s.state, []);
     else showLobby();
   }
@@ -238,16 +279,38 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     else showMessage({ title: 'Preparando a partida', text: 'Sorteando os territórios…' });
   }
 
-  function leave() {
+  // Encerra a sessão atual. keepRoom: mantém a sala salva para "Voltar para a sala".
+  function teardown({ keepRoom = false } = {}) {
     const s = session;
     session = null;
+    gen += 1;
     ui.closeSheet();
     if (s) { try { s.leave(); } catch { /* ignora */ } }
-    if (kind === 'online') store.set(K_LAST, null);
+    if (kind === 'online') {
+      if (keepRoom) rememberRoomFor(s);
+      else store.set(K_LAST, null);
+    }
     kind = null;
     destroyMap();
-    game = null;
+    destroyGame();
+  }
+
+  function rememberRoomFor(s) {
+    if (!s || !s.code) return;
+    store.set(K_LAST, JSON.stringify({ code: s.code, isHost: !!s.isHost, name: s.__name || name, ts: Date.now() }));
+  }
+
+  function leave() {
+    // Convidado saindo com a partida em andamento: o lugar continua guardado
+    // (o net mantém o token) e a tela inicial oferece "Voltar para a sala".
+    const keepRoom = kind === 'online' && !!session && !session.isHost && !!shown && !isOver(shown);
+    teardown({ keepRoom });
     showHome();
+  }
+
+  function destroyGame() {
+    if (game && typeof game.destroy === 'function') safe(() => game.destroy());
+    game = null;
   }
 
   function inviteLink(code) {
@@ -298,6 +361,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       onRemove: (id) => act(() => s.removePlayer(id)),
       onMode: (m) => act(() => s.setMode(m)),
       onStart: () => act(() => s.start()),
+      onReconnect: () => reconnectNow(),
     });
     updateLobby();
   }
@@ -322,7 +386,17 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       me: session.me,
       isHost: !!session.isHost,
       statusText,
+      canReconnect: status === 'offline' && canReconnect(),
     });
+  }
+
+  function canReconnect() {
+    return kind === 'online' && !!session && typeof session.reconnect === 'function';
+  }
+
+  function reconnectNow() {
+    if (!canReconnect()) return;
+    act(() => session.reconnect());
   }
 
   /* ---------------- jogo: utilidades ---------------- */
@@ -373,15 +447,36 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
 
   function onState(st, events) {
     if (!st) {
-      if (kind === 'online' && screen !== 'lobby') { destroyMap(); game = null; showLobby(); }
+      if (kind === 'online' && screen !== 'lobby') { destroyMap(); destroyGame(); showLobby(); }
       return;
     }
-    chain = chain.then(() => handleState(st, events)).catch((e) => console.error('[main] estado', e));
+    const g = gen;
+    chain = chain.then(() => (g === gen ? handleState(st, events, g) : null)).catch((e) => console.error('[main] estado', e));
   }
 
-  async function handleState(st, events) {
-    if (!session) return;
+  function syncPlaceQueue(st) {
+    const key = `${st.turn.idx}:${st.turn.round}:${st.turn.phase}`;
+    if (key !== placeKey || typeof st.seq !== 'number' || typeof placeSeq !== 'number') placeQ = [];
+    else if (st.seq > placeSeq) placeQ.splice(0, st.seq - placeSeq);
+    placeKey = key;
+    placeSeq = typeof st.seq === 'number' ? st.seq : null;
+  }
+
+  // Exércitos ainda disponíveis contando o que já foi enviado e não voltou no estado.
+  function placeLeft(st) {
+    return (st.turn.toPlace ?? 0) - placeQ.reduce((a, b) => a + b, 0);
+  }
+
+  async function handleState(st, events, g = gen) {
+    if (!session || g !== gen) return;
     const over = isOver(st);
+    if (kind === 'online') {
+      // Fim da partida: a sala não precisa mais ser oferecida na tela inicial.
+      if (over) { if (roomSaved) { roomSaved = false; store.set(K_LAST, null); } } else if (!roomSaved) rememberRoom();
+    }
+    // Nova partida nesta sala: sai da tela de fim e começa do zero.
+    if (screen === 'over' && !over) resetPlayState();
+    syncPlaceQueue(st);
     if (screen !== 'game' && !(screen === 'over' && over)) enterGame();
 
     for (const ev of events) {
@@ -392,7 +487,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     if (map && screen === 'game' && events.length) {
       await withTimeout(safe(() => map.animate(events), null), 1500);
     }
-    if (!session) return;
+    if (!session || g !== gen) return;
 
     announce(st, events);
     shown = st;
@@ -400,7 +495,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
 
     if (over && screen === 'game') {
       await delay(events.length ? 900 : 0);
-      if (session && shown === st) showOver(st);
+      if (session && g === gen && shown === st) showOver(st);
     }
   }
 
@@ -419,7 +514,9 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   function enterGame() {
     screen = 'game';
     ui.closeSheet();
+    destroyGame();
     game = ui.createGameScreen(root, {
+      onReconnect: canReconnect() ? reconnectNow : null,
       onCards: openCards,
       onMission: openMission,
       onLog: openLog,
@@ -651,6 +748,11 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   function onTap(terr) {
     const st = shown;
     if (!st || !game || game.handoffVisible) return;
+    if (!terr) {
+      // Toque no mar: só limpa a seleção, sem aviso.
+      if (sel.from || sel.to) { clearSel(); renderGame(st); }
+      return;
+    }
     if (!canAct(st)) {
       const owner = playerById(st, st.owner[terr]);
       ui.toast(`${terrName(terr)} · ${st.armies[terr] ?? 0} exércitos${owner ? ` · ${owner.name}` : ''}`, 'info', 1600);
@@ -664,8 +766,9 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     if (ph === 'setup' || ph === 'reinforce') {
       if (!mine) { ui.toast('Toque num território seu.', 'info', 1600); return; }
       if (ph === 'reinforce' && handOf(st, me).length >= 5) { openCards(); return; }
-      if ((st.turn.toPlace ?? 0) < 1) return;
+      if (placeLeft(st) < 1) return; // toques rápidos: não envia além do que resta
       sel.last = terr;
+      placeQ.push(1);
       send({ type: 'place', terr, n: 1 });
       renderGame(st);
       return;
@@ -707,9 +810,12 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   function placeBulk(which) {
     const st = shown;
     if (!st || !canAct(st) || !sel.last) return;
-    const left = st.turn.toPlace ?? 0;
+    const left = placeLeft(st);
     const n = which === 'all' ? left : Math.min(5, left);
-    if (n > 0) send({ type: 'place', terr: sel.last, n });
+    if (n > 0) {
+      placeQ.push(n);
+      send({ type: 'place', terr: sel.last, n });
+    }
   }
 
   function doAttack(n, blitz) {
@@ -809,7 +915,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
   function showOver(st) {
     screen = 'over';
     destroyMap();
-    game = null;
+    destroyGame();
     ui.closeSheet();
     ui.clearToasts();
     const winner = playerById(st, st.winner) || curPlayer(st);

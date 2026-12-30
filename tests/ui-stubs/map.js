@@ -9,6 +9,8 @@ export function createMap(container) {
   svg.setAttribute('class', 'stub-map');
   svg.style.cssText = 'width:100%;height:100%;display:block;background:#e9eff2';
   container.append(svg);
+  // toque no mar (fora dos territórios): como o map.js real, avisa com null
+  svg.addEventListener('click', (e) => { if (e.target === svg) tapCb(null); });
   const nodes = {};
   let tapCb = () => {};
   const rows = [];

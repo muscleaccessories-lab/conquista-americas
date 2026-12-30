@@ -1,5 +1,5 @@
 /* Conquista das Américas — visual das telas e do HUD (Front-end 2).
-   Tema claro, um acento (azul petróleo), tipografia Manrope com fallback do sistema.
+   Tema claro, um acento (azul petróleo), tipografia do sistema (SF Pro no iPhone/iPad).
    O estilo do mapa fica em css/map.css (Front-end 1). */
 
 :root {
@@ -28,7 +28,7 @@
   --radius-lg: 22px;
   --shadow-1: 0 1px 2px rgba(21, 24, 29, 0.06);
   --shadow-2: 0 1px 2px rgba(21, 24, 29, 0.05), 0 10px 30px rgba(21, 24, 29, 0.10);
-  --font: 'Manrope', -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, 'Segoe UI', Roboto, sans-serif;
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, 'Segoe UI', Roboto, sans-serif;
   --sat: env(safe-area-inset-top, 0px);
   --sab: env(safe-area-inset-bottom, 0px);
   --sal: env(safe-area-inset-left, 0px);
@@ -63,6 +63,7 @@ h1, h2, h3, p { margin: 0; }
 [hidden] { display: none !important; }
 
 :focus-visible {
+  outline: 3px solid rgba(12, 107, 115, 0.55);
   outline: 3px solid color-mix(in srgb, var(--accent) 55%, transparent);
   outline-offset: 2px;
 }
@@ -200,8 +201,8 @@ h1, h2, h3, p { margin: 0; }
   appearance: none;
 }
 .input::placeholder { color: #9a9fa8; font-weight: 400; }
-.input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
-.input.is-invalid { border-color: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 16%, transparent); }
+.input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(12, 107, 115, 0.22); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+.input.is-invalid { border-color: var(--danger); box-shadow: 0 0 0 3px rgba(180, 50, 31, 0.16); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 16%, transparent); }
 .input-code {
   min-height: 64px;
   font-size: 30px;
@@ -344,6 +345,7 @@ h1, h2, h3, p { margin: 0; }
 .home-actions { display: grid; gap: 10px; }
 .group { display: grid; gap: 10px; }
 .group-title { font-size: 15px; font-weight: 650; color: var(--ink-2); padding-left: 2px; }
+.group-note { font-size: 14px; color: var(--ink-3); padding-left: 2px; margin-top: -4px; }
 .home-foot { font-size: 13px; color: var(--ink-3); text-align: center; }
 
 .resume {
@@ -352,6 +354,7 @@ h1, h2, h3, p { margin: 0; }
   min-height: 64px;
   padding: 12px 16px;
   border-radius: var(--radius);
+  border: 1px solid #98bab9;
   border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
   background: var(--accent-soft);
   color: var(--ink);
@@ -417,6 +420,7 @@ h1, h2, h3, p { margin: 0; }
 .player-tags { font-size: 13px; color: var(--ink-2); }
 .player-tags:empty { display: none; }
 .lobby-status:empty { display: none; }
+.lobby-status { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; }
 .status-inline { font-size: 14px; color: var(--warn-ink); }
 
 .lobby-foot {
@@ -425,6 +429,7 @@ h1, h2, h3, p { margin: 0; }
   display: grid;
   gap: 10px;
   padding: 14px calc(var(--sar) + 20px) calc(var(--sab) + 14px) calc(var(--sal) + 20px);
+  background: rgba(246, 246, 243, 0.88);
   background: color-mix(in srgb, var(--bg) 88%, transparent);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
@@ -466,11 +471,22 @@ h1, h2, h3, p { margin: 0; }
   justify-content: space-between;
   gap: 8px;
   padding: calc(var(--sat) + 4px) calc(var(--sar) + 6px) 4px calc(var(--sal) + 14px);
+  background: rgba(255, 255, 255, 0.9);
   background: color-mix(in srgb, var(--surface) 90%, transparent);
   -webkit-backdrop-filter: saturate(1.4) blur(14px);
   backdrop-filter: saturate(1.4) blur(14px);
   border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
 }
+.hud-offline {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 0 2px;
+}
+.hud-offline-text { font-size: 14px; font-weight: 600; color: var(--danger); min-width: 0; }
 .hud-turn { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
 .hud-turn .dot { width: 14px; height: 14px; }
 .hud-turn-text { display: grid; min-width: 0; line-height: 1.2; }
@@ -719,6 +735,7 @@ h1, h2, h3, p { margin: 0; }
 .card-oculta { color: var(--ink-3); }
 .game-card[aria-pressed='true'] {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(12, 107, 115, 0.22);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
   transform: translateY(-3px);
 }

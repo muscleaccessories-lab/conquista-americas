@@ -105,7 +105,8 @@ function memoryNetwork() {
 
 test('sala: anfitrião + convidado + bot jogam até o fim com estado redigido', async () => {
   const net = memoryNetwork();
-  const host = await createHost({ name: 'Ana', transport: net, botDelay: 0, resume: false });
+  // O convidado deste teste joga sem pausa (centenas de ações por segundo): sem limite de ritmo.
+  const host = await createHost({ name: 'Ana', transport: net, botDelay: 0, resume: false, limits: { msgsPerSec: Infinity } });
   assert.match(host.code, /^[A-HJ-NP-Z]{5}$/);
   const guest = await joinRoom(host.code.toLowerCase(), { name: 'Beto', transport: net });
   assert.equal(guest.me, 'p2');

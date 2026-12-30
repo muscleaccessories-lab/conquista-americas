@@ -58,6 +58,14 @@ function makeSession({ code, isHost, me, players, mode, autoIds = [], local = fa
     skipOffline() { ev.emit('error', 'Ninguém está offline há mais de 60 s.'); return false; },
     leave() { clearTimeout(timer); full = null; },
   };
+  // convidado: reconectar depois de ficar offline
+  if (!isHost && !local) {
+    session.reconnect = () => {
+      session.__reconnects = (session.__reconnects || 0) + 1;
+      session.status = 'online';
+      ev.emit('status', 'online');
+    };
+  }
   function push(events) {
     const v = viewerOf();
     session.viewer = v;

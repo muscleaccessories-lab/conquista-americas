@@ -283,7 +283,8 @@ export function renderHome(root, { name, resume, onName, onCreate, onJoin, onLoc
         button('Criar sala', need((n, btn) => onCreate(n, btn)), { variant: 'primary', iconName: 'users', cls: 'btn-lg', attrs: { id: 'btn-create' } }),
         button('Entrar com código', need((n) => onJoin(n)), { variant: 'secondary', iconName: 'link', cls: 'btn-lg', attrs: { id: 'btn-join' } })),
       h('section', { class: 'group' },
-        h('h2', { class: 'group-title' }, 'Sem internet'),
+        h('h2', { class: 'group-title' }, 'Neste aparelho'),
+        h('p', { class: 'group-note' }, 'Jogar neste aparelho funciona sem outras pessoas.'),
         h('div', { class: 'list' },
           row('device', 'Jogar neste aparelho', 'De 2 a 6 pessoas passando o mesmo iPhone ou iPad', () => onLocal(getName()), 'btn-local'),
           row('chip', 'Contra o computador', 'Você contra 1 a 5 adversários automáticos', () => onBots(getName()), 'btn-bots'))),
@@ -412,12 +413,14 @@ export function renderLocalSetup(root, { vsBots, name = '', colors, onBack, onSt
 /* ------------------------------------------------------------------ */
 
 export function renderLobby(root, h0) {
-  const { code, link, canShare, onBack, onCopy, onShare, onAddBot, onRemove, onMode, onStart } = h0;
+  const { code, link, canShare, onBack, onCopy, onShare, onAddBot, onRemove, onMode, onStart, onReconnect } = h0;
   const players = h('ul', { class: 'list lobby-players', id: 'lobby-players' });
   const count = h('span', { class: 'muted' });
   const modeSlot = h('div', { class: 'stack' });
   const footer = h('div', { class: 'lobby-foot' });
   const status = h('span', { class: 'status-inline' });
+  const reconnectBtn = button('Reconectar', () => onReconnect && onReconnect(), { variant: 'secondary', cls: 'btn-sm', iconName: 'restart', attrs: { id: 'btn-reconnect-lobby', hidden: true } });
+  const statusBox = h('div', { class: 'lobby-status', hidden: true }, status, reconnectBtn);
   const botBtn = button('Adicionar computador', onAddBot, { variant: 'ghost', iconName: 'plus', attrs: { id: 'btn-add-bot' } });
 
   const codeEl = h('div', { class: 'room-code', 'aria-label': `Código da sala ${code.split('').join(' ')}` }, ...code.split('').map((c) => h('span', { 'aria-hidden': 'true' }, c)));
@@ -438,11 +441,11 @@ export function renderLobby(root, h0) {
         players,
         botBtn),
       modeSlot,
-      h('div', { class: 'lobby-status' }, status)),
+      statusBox),
     footer));
 
   return {
-    update({ lobby, me, isHost, statusText }) {
+    update({ lobby, me, isHost, statusText, canReconnect = false }) {
       const ps = lobby?.players || [];
       count.textContent = `${ps.length} de 6`;
       players.replaceChildren(...ps.map((p, i) => {
@@ -475,6 +478,8 @@ export function renderLobby(root, h0) {
       }
       status.textContent = statusText || '';
       status.hidden = !statusText;
+      reconnectBtn.hidden = !(canReconnect && onReconnect);
+      statusBox.hidden = status.hidden && reconnectBtn.hidden;
       if (isHost) {
         const ok = ps.length >= 2;
         footer.replaceChildren(...[
@@ -516,12 +521,17 @@ export function createGameScreen(root, cb) {
   const missionBtn = iconButton('flag', 'Meu objetivo', () => cb.onMission(), { class: 'hud-btn', attrs: { id: 'btn-mission' } });
   const logBtn = iconButton('history', 'Histórico', () => cb.onLog(), { class: 'hud-btn', attrs: { id: 'btn-log' } });
   const menuBtn = iconButton('more', 'Mais opções', () => cb.onMenu(), { class: 'hud-btn', attrs: { id: 'btn-menu' } });
+  // Faixa de "sem conexão" com o botão Reconectar (só aparece com status 'offline').
+  const reconnectBtn = button('Reconectar', () => cb.onReconnect && cb.onReconnect(), { variant: 'primary', cls: 'btn-sm', iconName: 'restart', attrs: { id: 'btn-reconnect' } });
+  const offlineBar = h('div', { class: 'hud-offline', hidden: true, role: 'status' },
+    h('span', { class: 'hud-offline-text' }, 'Sem conexão com a sala.'), reconnectBtn);
 
   const topbar = h('header', { class: 'hud-top' },
     h('div', { class: 'hud-turn', 'aria-live': 'polite' },
       turnDot,
       h('span', { class: 'hud-turn-text' }, turnName, h('span', { class: 'turn-meta-line' }, turnMeta, statusText))),
-    h('div', { class: 'hud-actions' }, h('span', { class: 'conn-wrap' }, statusDot), missionBtn, cardsBtn, logBtn, menuBtn));
+    h('div', { class: 'hud-actions' }, h('span', { class: 'conn-wrap' }, statusDot), missionBtn, cardsBtn, logBtn, menuBtn),
+    offlineBar);
 
   const panel = h('section', { class: 'hud-panel', id: 'panel', 'aria-live': 'polite' });
   const overlay = h('div', { class: 'handoff', hidden: true });
@@ -544,12 +554,14 @@ export function createGameScreen(root, cb) {
     mapEl.style.setProperty('--hud-left', `${left}px`);
     mapEl.dataset.hudInsets = `${top},0,${bottom},${left}`;
   };
+  let ro = null;
   if (typeof ResizeObserver === 'function') {
-    const ro = new ResizeObserver(publishInsets);
+    ro = new ResizeObserver(publishInsets);
     ro.observe(topbar);
     ro.observe(panel);
   }
   window.addEventListener('resize', publishInsets);
+  let destroyed = false;
 
   let lastKey = null;
   let ui = { dice: null, slider: null };
@@ -739,6 +751,7 @@ export function createGameScreen(root, cb) {
     setStatus(s) {
       if (!s) { statusDot.parentElement.hidden = true; statusText.textContent = ''; turnMeta.hidden = false; return; }
       statusDot.parentElement.hidden = false;
+      if (s !== 'offline') offlineBar.hidden = true;
       statusDot.className = `conn conn-${s}`;
       const label = { online: 'Conectado', conectando: 'Conectando…', reconectando: 'Reconectando…', offline: 'Sem conexão' }[s] || s;
       statusDot.setAttribute('aria-label', label);
@@ -746,6 +759,7 @@ export function createGameScreen(root, cb) {
       statusText.textContent = s === 'online' ? '' : label;
       turnMeta.hidden = s !== 'online';
       turnMeta.textContent = metaText;
+      offlineBar.hidden = !(s === 'offline' && typeof cb.onReconnect === 'function');
     },
     setPanel,
     showHandoff({ name, color, sub, onConfirm }) {
@@ -761,6 +775,14 @@ export function createGameScreen(root, cb) {
     },
     hideHandoff() { overlay.hidden = true; overlay.replaceChildren(); },
     get handoffVisible() { return !overlay.hidden; },
+    // Desliga observadores e ouvintes da janela (chamar ao sair ou recriar a tela).
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      if (ro) ro.disconnect();
+      ro = null;
+      window.removeEventListener('resize', publishInsets);
+    },
   };
 }
 

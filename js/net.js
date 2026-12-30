@@ -14,6 +14,14 @@ const SILENCE_MS = 15_000;
 const STORE_HOST = 'conquista-americas:host';
 const STORE_GUEST = 'conquista-americas:guest';
 const SAVE_MAX_AGE = 24 * 60 * 60 * 1000;
+const RECONNECT_WINDOW_MS = 5 * 60_000;
+// Limites do anfitrião contra convidados com defeito ou mal-intencionados.
+const DEFAULT_LIMITS = {
+  msgsPerSec: 20, // acima disso as mensagens do segundo são ignoradas; 3 segundos seguidos assim fecham a conexão
+  maxBytes: 8 * 1024, // mensagem maior fecha a conexão
+  helloMs: 10_000, // conexão que não se apresenta nesse prazo é fechada
+  maxConns: 12, // conexões simultâneas (inclui as que ainda não mandaram hello)
+};
 
 // ---------- utilidades ----------
 
@@ -95,6 +103,28 @@ export function lastRoom() {
   return s && s.code ? { code: s.code, name: s.name } : null;
 }
 
+export function clearLastRoom() {
+  store.remove(STORE_GUEST);
+}
+
+function isPlainObject(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+// Ação vinda de fora (convidado ou interface). `force` é só para skipOffline e bots.
+function checkPublicAction(action) {
+  if (!isPlainObject(action) || typeof action.type !== 'string') throw new Error('Ação inválida.');
+  if (Object.hasOwn(action, 'force')) throw new Error('Ação não permitida.');
+}
+
+function messageSize(msg) {
+  if (typeof msg === 'string') return msg.length;
+  if (msg && typeof msg.byteLength === 'number') return msg.byteLength;
+  try { return JSON.stringify(msg).length; } catch { return Infinity; }
+}
+
 // ---------- transporte PeerJS (trocável) ----------
 // Interface do transporte:
 //   listen(id, { onConnection(conn), onStatus(status) }) -> Promise<{ close() }>
@@ -123,7 +153,7 @@ function wrapPeerConn(c, onClosed) {
   };
 }
 
-export function createPeerTransport() {
+export function createPeerTransport({ retryBaseMs = 2000, retryMaxMs = 30_000 } = {}) {
   const Peer = globalThis.Peer;
   if (typeof Peer !== 'function') {
     throw new Error('A biblioteca de conexão (PeerJS) não carregou. Verifique a internet e recarregue a página.');
@@ -131,33 +161,74 @@ export function createPeerTransport() {
   return {
     listen(id, { onConnection, onStatus = () => {} }) {
       return new Promise((resolve, reject) => {
-        const peer = new Peer(id, { debug: 1 });
+        let peer = null;
         let opened = false;
         let closed = false;
-        peer.on('open', () => {
-          onStatus('online');
-          if (opened) return;
-          opened = true;
-          resolve({ close() { closed = true; peer.destroy(); } });
-        });
-        peer.on('connection', (c) => {
-          c.on('open', () => onConnection(wrapPeerConn(c)));
-        });
-        peer.on('disconnected', () => {
-          if (closed) return;
+        let retryTimer = null;
+        let checkTimer = null;
+        let attempt = 0;
+        // Depois de aberta, qualquer queda (servidor fora, 'unavailable-id' ao reconectar,
+        // peer destruído) vira nova tentativa com espera crescente: 2 s, 4 s, 8 s… até 30 s.
+        const scheduleRetry = () => {
+          if (closed || retryTimer) return;
           onStatus('reconectando');
-          setTimeout(() => { if (!closed && !peer.destroyed) peer.reconnect(); }, 2000);
-        });
-        peer.on('error', (err) => {
-          if (!opened) {
-            const e = new Error(err.type === 'unavailable-id' ? 'Código de sala em uso.' : 'Não foi possível conectar ao servidor de salas.');
-            e.code = err.type;
-            peer.destroy();
-            reject(e);
-          } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
-            onStatus('reconectando');
-          }
-        });
+          const wait = Math.min(retryBaseMs * 2 ** attempt, retryMaxMs);
+          attempt += 1;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (closed) return;
+            clearTimeout(checkTimer);
+            if (!peer || peer.destroyed) make();
+            else if (peer.disconnected) {
+              try { peer.reconnect(); } catch { scheduleRetry(); return; }
+            } else if (peer.open) { attempt = 0; onStatus('online'); return; }
+            // Se a tentativa não der sinal (nem open nem erro), tenta de novo.
+            checkTimer = setTimeout(() => {
+              if (!closed && peer && (peer.destroyed || peer.disconnected || !peer.open)) scheduleRetry();
+            }, Math.max(retryMaxMs, 5000));
+          }, wait);
+        };
+        function make() {
+          const p = new Peer(id, { debug: 1 });
+          peer = p;
+          p.on('open', () => {
+            if (p !== peer || closed) return;
+            attempt = 0;
+            clearTimeout(checkTimer);
+            onStatus('online');
+            if (opened) return;
+            opened = true;
+            resolve({
+              close() {
+                closed = true;
+                clearTimeout(retryTimer);
+                clearTimeout(checkTimer);
+                if (peer) peer.destroy();
+              },
+            });
+          });
+          p.on('connection', (c) => {
+            c.on('open', () => { if (!closed) onConnection(wrapPeerConn(c)); });
+          });
+          p.on('disconnected', () => { if (p === peer && opened && !closed) scheduleRetry(); });
+          p.on('close', () => { if (p === peer && opened && !closed) scheduleRetry(); });
+          p.on('error', (err) => {
+            if (p !== peer || closed) return;
+            if (!opened) {
+              const e = new Error(err.type === 'unavailable-id' ? 'Código de sala em uso.' : 'Não foi possível conectar ao servidor de salas.');
+              e.code = err.type;
+              closed = true;
+              p.destroy();
+              reject(e);
+              return;
+            }
+            // Erros de uma conexão com convidado (ex.: 'peer-unavailable') não derrubam a sala.
+            if (p.destroyed || p.disconnected || ['network', 'server-error', 'socket-error', 'socket-closed', 'unavailable-id'].includes(err.type)) {
+              scheduleRetry();
+            }
+          });
+        }
+        make();
       });
     },
     connect(id) {
@@ -225,7 +296,8 @@ function createRunner({ full, botDelay, onChange }) {
 
 // ---------- anfitrião ----------
 
-export async function createHost({ name, resume = true, transport, botDelay = BOT_DELAY } = {}) {
+export async function createHost({ name, resume = true, transport, botDelay = BOT_DELAY, limits } = {}) {
+  const lim = { ...DEFAULT_LIMITS, ...(limits || {}) };
   const t = transport || createPeerTransport();
   const ev = createEmitter();
   const saved = resume ? store.get(STORE_HOST) : null;
@@ -239,6 +311,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   let runner = null;
   const conns = new Set(); // { conn, pid, lastSeen }
   let session = null;
+  let closing = false; // leave() já foi chamado
   let status = 'conectando';
   function setStatus(s) {
     status = s;
@@ -280,6 +353,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   });
 
   function save() {
+    if (closing) return;
     store.set(STORE_HOST, { code, players, mode, nextId, full: runner ? runner.full : null, savedAt: Date.now() });
   }
 
@@ -303,28 +377,72 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
   }
 
   function onConnection(conn) {
-    const entry = { conn, pid: null, lastSeen: Date.now() };
+    if (closing) { conn.close(); return; }
+    if (conns.size >= lim.maxConns) {
+      conn.send({ t: 'err', msg: 'A sala está cheia.' });
+      setTimeout(() => conn.close(), 300);
+      return;
+    }
+    const now0 = Date.now();
+    const entry = { conn, pid: null, lastSeen: now0, winStart: now0, count: 0, over: false, strikes: 0 };
     conns.add(entry);
+    // Quem conecta e não se apresenta em ~10 s é fechado (não ocupa vaga).
+    const helloTimer = setTimeout(() => { if (!entry.pid && conns.has(entry)) conn.close(); }, lim.helloMs);
+    if (helloTimer.unref) helloTimer.unref();
     conn.onClose(() => {
-      conns.delete(entry);
+      clearTimeout(helloTimer);
+      if (!conns.delete(entry) || closing) return;
       const p = players.find((x) => x.id === entry.pid);
       // Só marca offline se não houver outra conexão ativa do mesmo jogador.
-      if (p && ![...conns].some((c) => c.pid === p.id)) {
+      if (p && !p.isBot && ![...conns].some((c) => c.pid === p.id)) {
         p.online = false;
         p.offlineSince = Date.now();
         broadcastLobby();
       }
     });
     conn.onMessage((msg) => {
-      entry.lastSeen = Date.now();
-      if (!msg || typeof msg !== 'object') return;
+      if (closing || !conns.has(entry)) return;
+      // Limite de ritmo por conexão (janela de 1 s).
+      const now = Date.now();
+      if (now - entry.winStart >= 1000) {
+        entry.strikes = entry.over ? entry.strikes : 0;
+        entry.winStart = now;
+        entry.count = 0;
+        entry.over = false;
+      }
+      entry.count += 1;
+      if (entry.count > lim.msgsPerSec) {
+        if (!entry.over) { entry.over = true; entry.strikes += 1; }
+        if (entry.strikes >= 3 || entry.count > lim.msgsPerSec * 5) conn.close();
+        return;
+      }
+      if (messageSize(msg) > lim.maxBytes) { conn.close(); return; }
+      entry.lastSeen = now;
+      if (!isPlainObject(msg)) return;
       if (msg.t === 'ping') conn.send({ t: 'pong' });
       else if (msg.t === 'hello') onHello(entry, msg);
       else if (msg.t === 'act') onAct(entry, msg.action);
+      else if (msg.t === 'bye') onBye(entry);
     });
   }
 
+  // Convidado saiu pelo menu antes de a partida começar: libera o lugar na sala.
+  // Com a partida em andamento o lugar fica guardado (ele pode voltar com o mesmo token).
+  function onBye(entry) {
+    if (!entry.pid || (runner && runner.full.turn.phase !== 'over')) return;
+    const id = entry.pid;
+    entry.pid = null;
+    if (!runner) players = players.filter((x) => x.id !== id);
+    else {
+      const p = players.find((x) => x.id === id);
+      if (p) { p.online = false; p.offlineSince = Date.now(); }
+    }
+    broadcastLobby();
+    entry.conn.close();
+  }
+
   function onHello(entry, msg) {
+    if (entry.pid) return; // um hello por conexão (evita jogadores fantasmas)
     const token = typeof msg.token === 'string' && msg.token.length >= 8 ? msg.token : null;
     let p = token && players.find((x) => x.token === token);
     if (p) {
@@ -332,7 +450,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       for (const c of conns) {
         if (c !== entry && c.pid === p.id) {
           c.pid = null;
-          c.conn.send({ t: 'kick', msg: 'Você entrou na sala por outra aba ou aparelho.' });
+          c.conn.send({ t: 'kick', reason: 'replaced', msg: 'Você entrou na sala por outra aba ou aparelho.' });
           const old = c.conn;
           setTimeout(() => old.close(), 300);
         }
@@ -359,6 +477,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     if (!entry.pid) return;
     if (!runner) { entry.conn.send({ t: 'err', msg: 'A partida ainda não começou.' }); return; }
     try {
+      checkPublicAction(action); // convidado nunca usa force
       runner.apply(entry.pid, action);
     } catch (e) {
       entry.conn.send({ t: 'err', msg: e.message });
@@ -390,6 +509,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     on: ev.on,
     send: hostOnly((action) => {
       if (!runner) throw new Error('A partida ainda não começou.');
+      checkPublicAction(action);
       runner.apply(me, action);
       return true;
     }),
@@ -415,7 +535,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       if (!p) throw new Error('Jogador não encontrado.');
       for (const c of conns) {
         if (c.pid === id) {
-          c.conn.send({ t: 'kick', msg: runner ? 'O anfitrião passou seu lugar para o computador.' : 'Você foi removido da sala.' });
+          c.conn.send({ t: 'kick', reason: 'removed', msg: runner ? 'O anfitrião passou seu lugar para o computador.' : 'Você foi removido da sala.' });
           c.pid = null;
           const conn = c.conn;
           setTimeout(() => conn.close(), 300);
@@ -438,9 +558,12 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       broadcastLobby();
       return true;
     }),
+    // Também serve para "Nova partida nesta sala": se a anterior acabou, recria o jogo
+    // com os mesmos jogadores (os convidados recebem o novo estado e voltam ao jogo).
     start: hostOnly(() => {
-      if (runner) throw new Error('A partida já começou.');
+      if (runner && runner.full.turn.phase !== 'over') throw new Error('A partida já começou.');
       if (players.length < 2) throw new Error('São precisos pelo menos 2 jogadores.');
+      if (runner) { runner.stop(); runner = null; }
       startRunner(createGame({
         players: players.map(({ id, name: n, isBot }) => ({ id, name: n, isBot })),
         mode,
@@ -463,11 +586,18 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       return true;
     }),
     leave() {
+      if (closing) return;
+      closing = true;
       clearInterval(heartbeat);
       if (runner) runner.stop();
-      for (const c of conns) c.conn.close();
+      // Avisa todos antes de fechar (o aviso precisa de um instante para sair).
+      const list = [...conns];
       conns.clear();
-      if (listener) listener.close();
+      for (const c of list) c.conn.send({ t: 'kick', reason: 'closed', msg: 'O anfitrião fechou a sala.' });
+      setTimeout(() => {
+        for (const c of list) c.conn.close();
+        if (listener) listener.close();
+      }, 300);
       store.remove(STORE_HOST);
       setStatus('offline');
     },
@@ -484,7 +614,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
 
 // ---------- convidado ----------
 
-export async function joinRoom(rawCode, { name, transport } = {}) {
+export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = RECONNECT_WINDOW_MS } = {}) {
   const code = normalizeCode(rawCode);
   if (!code) throw new Error('Código inválido. São 5 letras.');
   const t = transport || createPeerTransport();
@@ -493,13 +623,27 @@ export async function joinRoom(rawCode, { name, transport } = {}) {
   const savedGuest = store.get(STORE_GUEST);
   const token = savedGuest && savedGuest.code === code && savedGuest.token ? savedGuest.token : randomToken();
   const myName = cleanName(name, savedGuest && savedGuest.name) || 'Jogador';
-  store.set(STORE_GUEST, { code, name: myName, token });
+  // O token só é gravado depois do 'welcome' (não apaga o lugar guardado de outra sala
+  // por causa de uma tentativa que falhou) e é apagado no fim da partida ou se removido.
+  let remembered = false;
+  const remember = () => {
+    if (remembered) return;
+    remembered = true;
+    store.set(STORE_GUEST, { code, name: myName, token });
+  };
+  const forget = () => {
+    remembered = false;
+    const s = store.get(STORE_GUEST);
+    if (s && s.code === code && s.token === token) store.remove(STORE_GUEST);
+  };
 
   let conn = null;
   let left = false;
   let lastMsg = Date.now();
   let reconnecting = false;
   let kicked = false;
+
+  const inRunningGame = () => !!(session.state && session.state.turn && session.state.turn.phase !== 'over');
 
   const session = {
     code,
@@ -521,12 +665,21 @@ export async function joinRoom(rawCode, { name, transport } = {}) {
     start: () => hostOnlyError(),
     skipOffline: () => hostOnlyError(),
     reconnect: () => { if (!conn && !left) { kicked = false; reconnectLoop(); } },
+    // Sair pelo menu com a partida em andamento guarda o lugar (token e sala salvos):
+    // dá para voltar pela tela inicial. Antes de começar (ou no fim), libera o lugar.
     leave() {
+      if (left) return;
       left = true;
       clearInterval(watchdog);
-      if (globalThis.document) globalThis.document.removeEventListener('visibilitychange', onVisible);
-      if (conn) conn.close();
-      store.remove(STORE_GUEST);
+      removeWakeListeners();
+      const keepSeat = inRunningGame();
+      const c = conn;
+      conn = null;
+      if (c) {
+        if (!keepSeat && !kicked) c.send({ t: 'bye' });
+        setTimeout(() => c.close(), keepSeat ? 0 : 200);
+      }
+      if (!keepSeat && !kicked) forget();
       setStatus('offline');
     },
   };
@@ -549,11 +702,12 @@ export async function joinRoom(rawCode, { name, transport } = {}) {
       const timer = setTimeout(() => { reject(new Error('A sala não respondeu.')); c.close(); }, 10000);
       c.onMessage((msg) => {
         lastMsg = Date.now();
-        if (!msg || typeof msg !== 'object') return;
+        if (!isPlainObject(msg)) return;
         if (msg.t === 'welcome') {
           welcomed = true;
           clearTimeout(timer);
           session.me = msg.playerId;
+          remember();
           resolve(c);
         } else if ((msg.t === 'err' || msg.t === 'kick') && !welcomed) {
           clearTimeout(timer);
@@ -577,13 +731,21 @@ export async function joinRoom(rawCode, { name, transport } = {}) {
   function onMessage(c, msg) {
     if (msg.t === 'ping') c.send({ t: 'pong' });
     else if (msg.t === 'lobby') { session.lobby = msg.lobby; ev.emit('lobby', msg.lobby); }
-    else if (msg.t === 'state') { session.state = msg.state; ev.emit('state', msg.state, msg.events || []); }
-    else if (msg.t === 'err') ev.emit('error', msg.msg);
+    else if (msg.t === 'state') {
+      session.state = msg.state;
+      // Fim da partida: o lugar não precisa mais ser guardado. Nova partida: volta a guardar.
+      if (msg.state && msg.state.turn && msg.state.turn.phase === 'over') forget();
+      else if (!left && !kicked) remember();
+      ev.emit('state', msg.state, msg.events || []);
+    } else if (msg.t === 'err') ev.emit('error', msg.msg);
     else if (msg.t === 'kick') {
-      // Removido pelo anfitrião ou substituído por outra aba: não tenta reconectar.
+      // Removido, sala fechada ou substituído por outra aba: não tenta reconectar.
+      // Trocado por outra aba: o token continua valendo para a aba nova.
       kicked = true;
+      if (msg.reason !== 'replaced') forget();
       ev.emit('error', msg.msg);
       setStatus('offline');
+      ev.emit('kicked', { msg: msg.msg, reason: msg.reason || 'removed' });
     }
   }
 
@@ -593,15 +755,17 @@ export async function joinRoom(rawCode, { name, transport } = {}) {
     setStatus('reconectando');
     const started = Date.now();
     let wait = 1000;
-    while (!left && Date.now() - started < 5 * 60_000) {
+    while (!left && Date.now() - started < reconnectWindowMs) {
       try {
-        conn = await connectOnce();
+        const c = await connectOnce();
+        if (left) { c.close(); break; }
+        conn = c;
         reconnecting = false;
         setStatus('online');
         return;
       } catch (e) {
         if (e.fatal) { ev.emit('error', e.message); break; }
-        await sleep(wait);
+        await sleep(Math.min(wait, Math.max(0, reconnectWindowMs - (Date.now() - started))));
         wait = Math.min(wait * 2, 8000);
       }
     }
@@ -617,18 +781,31 @@ export async function joinRoom(rawCode, { name, transport } = {}) {
     if (conn && Date.now() - lastMsg > SILENCE_MS) conn.close();
   }, PING_MS);
   if (watchdog.unref) watchdog.unref();
-  function onVisible() {
-    if (globalThis.document.visibilityState !== 'visible' || left) return;
-    if (!conn) { if (!kicked) reconnectLoop(); }
+
+  // Safari volta do segundo plano (visibilitychange/pageshow) ou a rede volta ('online'):
+  // reconecta sozinho, mesmo depois de ter desistido (status 'offline').
+  function onWake() {
+    if (left || kicked) return;
+    const doc = globalThis.document;
+    if (doc && doc.visibilityState === 'hidden') return;
+    if (!conn) reconnectLoop();
     else if (Date.now() - lastMsg > PING_MS * 2) conn.close();
   }
-  if (globalThis.document) globalThis.document.addEventListener('visibilitychange', onVisible);
+  const doc = globalThis.document;
+  const win = typeof globalThis.addEventListener === 'function' ? globalThis : null;
+  if (doc && doc.addEventListener) doc.addEventListener('visibilitychange', onWake);
+  if (win) { win.addEventListener('pageshow', onWake); win.addEventListener('online', onWake); }
+  function removeWakeListeners() {
+    if (doc && doc.removeEventListener) doc.removeEventListener('visibilitychange', onWake);
+    if (win) { win.removeEventListener('pageshow', onWake); win.removeEventListener('online', onWake); }
+  }
 
   try {
     conn = await connectOnce();
   } catch (e) {
+    left = true;
     clearInterval(watchdog);
-    if (globalThis.document) globalThis.document.removeEventListener('visibilitychange', onVisible);
+    removeWakeListeners();
     throw e;
   }
   setStatus('online');
@@ -661,6 +838,7 @@ export function createLocal({ names = ['Jogador 1'], bots = 1, mode = 'objetivos
       const cur = runner.full.players[runner.full.turn.idx];
       if (cur.isBot) { ev.emit('error', 'Aguarde a vez do computador.'); return false; }
       try {
+        checkPublicAction(action);
         runner.apply(cur.id, action);
         return true;
       } catch (e) {
