@@ -9,6 +9,7 @@
 import * as ui from './ui.js';
 import { PLAYER_COLORS } from './constants.js';
 import { MAPS, getMap } from './maps/index.js';
+import { regionInk } from './regions.js';
 import { createFx, confetti, reducedMotion } from './fx.js';
 import { createSound } from './sound.js';
 
@@ -64,10 +65,9 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
 
   // estado da interação no jogo
   let shown = null; // último estado exibido
-  let sel = { from: null, to: null, last: null };
+  let sel = { from: null, to: null, last: null, n: 0 };
   let dice = 3;
   let lastRoll = null;
-  let tradeBonus = 0;
   let confirmedFor = null; // modo local: quem confirmou a passagem do aparelho
   let missionSeen = {}; // jogador -> alvo perdido já avisado
   let beganKey = null; // modo local: turno cujo relógio já foi iniciado
@@ -230,10 +230,9 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
   // Estado da interação de uma partida (não mexe na fila de estados).
   function resetPlayState() {
     shown = null;
-    sel = { from: null, to: null, last: null };
+    sel = { from: null, to: null, last: null, n: 0 };
     dice = 3;
     lastRoll = null;
-    tradeBonus = 0;
     confirmedFor = null;
     missionSeen = {};
     beganKey = null;
@@ -269,7 +268,10 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     s.on('state', (st, events) => { if (session === s) onState(st, events || []); });
     s.on('error', (msg) => {
       if (session !== s) return;
-      if (placeQ.length) placeQ.shift(); // um envio de reforço pode ter sido recusado
+      if (placeQ.length) { // um envio de reforço pode ter sido recusado
+        placeQ.shift();
+        redraw();
+      }
       const text = errMsg(msg, 'Ação não permitida.');
       const now = Date.now();
       if (text === lastErr.msg && now - lastErr.at < 1500) return; // sem rajada do mesmo erro
@@ -277,10 +279,12 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       ui.toast(text, 'error');
     });
     s.on('status', (x) => {
-      if (session === s) placeQ = []; // o que saiu numa conexão que caiu não conta mais
       if (session !== s) return;
+      const waiting = placeQ.length > 0;
+      placeQ = []; // o que saiu numa conexão que caiu não conta mais
       status = x;
       if (game) game.setStatus(kind === 'online' ? x : null);
+      if (waiting) redraw();
       if (screen === 'lobby') updateLobby();
     });
     // Removido pelo anfitrião, sala fechada ou aberta em outra aba: volta ao início.
@@ -408,13 +412,17 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     updateLobby();
   }
 
+  // Devolve false quando a ação nem chegou a sair (recusada na hora ou sem conexão).
   function act(fn) {
     try {
       const r = fn();
+      if (r === false) return false;
       if (r && typeof r.catch === 'function') r.catch((e) => ui.toast(errMsg(e, 'Não foi possível.'), 'error'));
     } catch (e) {
       ui.toast(errMsg(e, 'Não foi possível.'), 'error');
+      return false;
     }
+    return true;
   }
 
   function updateLobby() {
@@ -483,8 +491,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
   }
 
   function send(action) {
-    if (!session) return;
-    act(() => session.send(action));
+    return !!session && act(() => session.send(action));
   }
 
   /* ---------------- jogo: estado e eventos ---------------- */
@@ -511,8 +518,10 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     placeSeq = typeof st.seq === 'number' ? st.seq : null;
   }
 
-  // Exércitos que ainda cabem no território, contando o que já foi enviado e não voltou no estado.
-  function placeLeft(st, terr) {
+  const redraw = () => { if (shown && game && session && screen === 'game') renderGame(shown); };
+
+  // O que falta colocar, já descontado o que foi enviado e ainda não voltou no estado.
+  function remaining(st) {
     const now = Date.now();
     placeQ = placeQ.filter((x) => now - x.at < 3000); // envio perdido não trava os toques
     let { free } = st.turn;
@@ -521,10 +530,17 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       const r = mapInfo.terr[q.terr].region;
       const bonus = Math.min(q.n, regional[r] || 0);
       if (bonus) regional[r] -= bonus;
+      if (!regional[r]) delete regional[r];
       free -= q.n - bonus;
     }
-    return Math.max(0, free + (regional[mapInfo.terr[terr].region] || 0));
+    free = Math.max(0, free);
+    return { free, regional, total: free + Object.values(regional).reduce((s, n) => s + n, 0) };
   }
+
+  const placeLeft = (st, terr) => {
+    const { free, regional } = remaining(st);
+    return free + (regional[mapInfo.terr[terr].region] || 0);
+  };
 
   async function handleState(st, events, g = gen) {
     if (!session || g !== gen) return;
@@ -547,7 +563,6 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     syncPlaceQueue(st);
     const before = shown;
 
-    for (const ev of events) if (ev.type === 'trade' && ev.who === viewerId(st)) tradeBonus += ev.value || 0;
     const rolls = events.filter((e) => e.type === 'roll' || e.type === 'rolls');
     if (rolls.length) {
       const last = rolls[rolls.length - 1];
@@ -637,7 +652,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       onMission: openMission,
       onLog: openLog,
       onMenu: openMenu,
-      onPlaceBulk: placeBulk,
+      onPlaceCount: (n) => setPlaceCount(sel.last, n),
+      onPlace: confirmPlace,
       onDice: (n) => { dice = n; rollStale = true; if (shown) renderGame(shown); },
       onAttack: (n) => doAttack(n, false),
       onBlitz: (n) => doAttack(n, true),
@@ -649,7 +665,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
         sel.to = null; // a origem continua escolhida enquanto ainda houver quem possa sair
         send(a);
       },
-      onEndTurn: () => { clearSel(); send({ type: 'endTurn' }); },
+      onEndTurn: () => askPass(() => { clearSel(); send({ type: 'endTurn' }); }),
       onClear: () => { clearSel(); if (shown) renderGame(shown); },
     });
     game.setStatus(kind === 'online' ? status : null);
@@ -657,6 +673,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     try {
       map = createMap(game.mapEl, { geo, data: mapInfo.data, name: mapInfo.name });
       map.onTap(onTap);
+      map.onRegion(showRegion);
       fx = createFx({ map, host: game.mapEl, sound, speed: () => (fast ? 0.5 : 1) });
     } catch (e) {
       console.error('[main] mapa', e);
@@ -680,9 +697,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     const tk = `${st.turn.idx}:${st.turn.round}`;
     if (tk !== turnKey) {
       turnKey = tk;
-      sel = { from: null, to: null, last: null };
+      sel = { from: null, to: null, last: null, n: 0 };
       lastRoll = null;
-      tradeBonus = 0;
       dice = 3;
       if (map && map.undoFit) safe(() => map.undoFit()); // o zoom automático era só da vez que acabou
       if (game) game.newTurn();
@@ -701,7 +717,11 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       if (ph === 'attack' && st.owner[sel.to] === me) sel.to = null;
       if (ph === 'move' && st.owner[sel.to] !== me) sel.to = null;
     }
-    if (sel.last && st.owner[sel.last] !== me) sel.last = null;
+    if (sel.last && (ph !== 'reinforce' || st.owner[sel.last] !== me)) { sel.last = null; sel.n = 0; }
+    if (sel.last) {
+      sel.n = Math.min(sel.n, placeLeft(st, sel.last));
+      if (sel.n < 1) sel.last = null;
+    }
   }
 
   const onlyRegional = (st) => st.turn.phase === 'reinforce' && !st.turn.free && st.turn.toPlace > 0;
@@ -779,12 +799,15 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     });
 
     if (map) {
-      const selected = mine ? (sel.from || (st.turn.phase === 'reinforce' && !onlyRegional(st) ? sel.last : null)) : null;
+      const selected = mine ? (sel.from || sel.last) : null;
       const targets = mapTargets(st);
       safe(() => map.render(st, { selected, targets, myId: me, dim: targets.length > 0 }));
     }
 
     game.setPanel(panelModel(st));
+
+    // confirmação de passar a vez aberta e a vez já mudou (tempo esgotado): não vale mais
+    if (ui.sheetIsOpen('sheet-pass') && passKey !== passSig(st)) ui.closeSheet();
 
     // folha de cartas aberta: atualiza se a mão ou a possibilidade de trocar mudou
     if (ui.sheetIsOpen('sheet-cards') && cardsSig(st) !== openCardsSig) openCards();
@@ -822,14 +845,14 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
 
     if (ph === 'reinforce') {
       const hand = handOf(st, me);
-      const last = sel.last && st.owner[sel.last] === me ? { ...terrView(st, sel.last), room: placeLeft(st, sel.last) } : null;
+      const last = sel.last && st.owner[sel.last] === me ? { ...terrView(st, sel.last), room: placeLeft(st, sel.last), n: sel.n } : null;
+      const left = remaining(st);
       return {
         kind: 'place',
-        toPlace: st.turn.toPlace,
-        free: st.turn.free,
-        regional: Object.entries(st.turn.regional).map(([id, n]) => ({ name: regionName(id), n })),
-        tradeBonus,
-        firstRound: st.turn.round === 1,
+        toPlace: left.total,
+        free: left.free,
+        regional: Object.entries(left.regional).map(([id, n]) => ({ name: regionName(id), n })),
+        calc: armyCount(st, me, st.turn.traded || 0),
         mustTrade: hand.length >= 5,
         canTrade: safe(() => engine.tradeSets(hand), []).length > 0,
         cardsCount: hand.length,
@@ -907,10 +930,8 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
         if (!placeQ.length && locked.length) ui.toast(`O que falta só pode entrar em ${locked.map(regionName).join(' ou ')}.`, 'info', 2200);
         return;
       }
-      sel.last = terr;
-      placeQ.push({ terr, n: 1, at: Date.now() });
-      send({ type: 'place', terr, n: 1 });
-      renderGame(st);
+      // Só escolhe; repetir o toque soma 1. Nada entra no mapa antes de Colocar.
+      setPlaceCount(terr, sel.last === terr ? sel.n + 1 : 1);
       return;
     }
 
@@ -961,15 +982,112 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
     requestAnimationFrame(() => requestAnimationFrame(() => { if (map && map.reveal) safe(() => map.reveal(ids)); }));
   }
 
-  function placeBulk(which) {
+  // Território e quantidade escolhidos no reforço, à espera de confirmação (0 desfaz a escolha).
+  function setPlaceCount(terr, n) {
     const st = shown;
-    if (!st || !canAct(st) || !sel.last) return;
-    const left = placeLeft(st, sel.last);
-    const n = which === 'all' ? left : Math.min(5, left);
-    if (n > 0) {
-      placeQ.push({ terr: sel.last, n, at: Date.now() });
-      send({ type: 'place', terr: sel.last, n });
-    }
+    if (!st || !canAct(st) || st.turn.phase !== 'reinforce') return;
+    sel.n = terr ? Math.min(n, placeLeft(st, terr)) : 0;
+    sel.last = sel.n > 0 ? terr : null;
+    renderGame(st);
+  }
+
+  function confirmPlace() {
+    const st = shown;
+    if (!st || !canAct(st) || st.turn.phase !== 'reinforce' || !sel.last) return;
+    const terr = sel.last;
+    const n = Math.min(sel.n, placeLeft(st, terr));
+    if (n < 1) return;
+    const go = () => {
+      // 'of' é quanto a pessoa via faltando: se um envio anterior ainda não tinha voltado e a conta
+      // mudou, as regras recusam, em vez de a vez passar sem confirmação.
+      const q = { terr, n, at: Date.now() };
+      const of = remaining(shown).total;
+      sel.last = null;
+      sel.n = 0;
+      placeQ.push(q);
+      if (!send({ type: 'place', terr, n, of })) {
+        placeQ = placeQ.filter((x) => x !== q);
+        sel.last = terr; // não saiu: a escolha continua para tentar de novo
+        sel.n = n;
+      }
+      redraw();
+      // envio sem resposta: o painel volta a mostrar o que falta (nunca no meio de uma animação)
+      setTimeout(() => { if (placeQ.includes(q)) redraw(); }, 3100);
+    };
+    // Na primeira rodada, colocar o último exército passa a vez: também pede confirmação.
+    if (st.turn.round === 1 && remaining(st).total - n <= 0) askPass(go, `${n === 1 ? 'O último exército vai' : `Os últimos ${n} exércitos vão`} para ${terrName(terr)}.`);
+    else go();
+  }
+
+  /* ---------------- passar a vez: sempre com confirmação ---------------- */
+
+  const passSig = (st) => (canAct(st) ? `${st.turn.idx}:${st.turn.round}:${st.turn.phase}` : null);
+  let passKey = null;
+  function askPass(run, detail = '') {
+    const st = shown;
+    if (!st || !canAct(st)) return;
+    passKey = passSig(st);
+    const key = passKey;
+    const n = st.players.length;
+    const next = Array.from({ length: n - 1 }, (_, i) => st.players[(st.turn.idx + 1 + i) % n]).find((p) => p.alive !== false);
+    openSheet(ui.confirmSheet({
+      title: 'Passar a vez?',
+      text: [detail, next ? `Depois disso é a vez de ${next.name} e não dá para voltar atrás.` : ''].filter(Boolean).join(' '),
+      confirm: 'Passar a vez',
+      cancel: 'Voltar',
+      guard: 400,
+      cls: 'sheet-pass',
+      onConfirm: () => {
+        ui.closeSheet();
+        if (shown && passSig(shown) === key) run();
+      },
+    }));
+  }
+
+  /* ---------------- regiões ---------------- */
+
+  // Conta dos exércitos de um turno: metade dos territórios (mínimo 3) mais as regiões completas.
+  function armyCount(st, pid, trade = 0) {
+    const r = pid && playerById(st, pid)?.alive !== false && safe(() => engine.reinforcementsFor(st, pid), null);
+    if (!r) return null;
+    return {
+      count: mapInfo.data.TERRITORIES.filter((t) => st.owner[t.id] === pid).length,
+      base: r.base, total: r.total, trade,
+      regions: r.regions.map((x) => ({ name: regionName(x.id), bonus: x.bonus })),
+    };
+  }
+
+  // Toque na plaquinha: destaca a região no mapa e diz o que falta.
+  function showRegion(id) {
+    const st = shown;
+    if (!st || !map || !game || game.handoffVisible) return;
+    map.showRegion(id);
+    const terrs = mapInfo.data.TERRITORIES.filter((t) => t.region === id);
+    const me = viewerId(st);
+    const missing = terrs.filter((t) => st.owner[t.id] !== me).map((t) => t.name);
+    const mine = !me ? `${terrs.length} territórios`
+      : !missing.length ? 'é toda sua'
+        : `você tem ${terrs.length - missing.length} de ${terrs.length}${missing.length <= 3 ? `, ${missing.length > 1 ? 'faltam' : 'falta'} ${missing.join(', ').replace(/, ([^,]*)$/, ' e $1')}` : ''}`;
+    ui.toast(`${regionName(id)} +${mapInfo.region[id].bonus}: ${mine}`, 'info', 4000);
+  }
+
+  function openRegions() {
+    const st = shown;
+    if (!st) return;
+    const me = viewerId(st);
+    ui.clearToasts();
+    openSheet(ui.regionsSheet({
+      calc: armyCount(st, me),
+      regions: mapInfo.data.REGIONS.map((r) => {
+        const terrs = mapInfo.data.TERRITORIES.filter((t) => t.region === r.id);
+        return {
+          id: r.id, name: r.name, bonus: r.bonus, ink: regionInk(r.tint, 0.5, 0.55),
+          mine: me ? terrs.filter((t) => st.owner[t.id] === me).length : null,
+          terrs: terrs.map((t) => ({ name: t.name, color: playerColor(st, st.owner[t.id]) })),
+        };
+      }),
+      onShow: (id) => { ui.closeSheet(); safe(() => map.resetView()); showRegion(id); },
+    }));
   }
 
   function doAttack(n, blitz) {
@@ -1055,6 +1173,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       }
     }
     if (map && typeof map.resetView === 'function') {
+      items.push({ icon: 'map', label: 'Regiões e bônus', desc: 'Quais territórios formam cada uma', id: 'menu-regions', onClick: openRegions });
       items.push({ icon: 'book', label: 'Como jogar', id: 'menu-rules', onClick: openRules });
       items.push({ icon: 'expand', label: 'Ver o mapa inteiro', id: 'menu-reset', onClick: () => { ui.closeSheet(); safe(() => map.resetView()); } });
     }

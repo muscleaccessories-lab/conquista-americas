@@ -583,3 +583,15 @@ test('R13: quem perde o alvo para outro jogador é avisado só na própria miss�
   for (const other of ['p0', 'p2']) assert.equal(JSON.stringify(redactFor(state, other)).includes('lostTarget'), false);
   assert.equal(JSON.stringify([events, state.log]).includes('lostTarget'), false);
 });
+
+test('colocar com a conta desatualizada é recusado e não passa a vez', () => {
+  const s = createGame({ mapId: 'americas', players: [{ id: 'p0', name: 'A' }, { id: 'p1', name: 'B' }, { id: 'p2', name: 'C' }], seed: 7 });
+  const pid = s.players[0].id;
+  const terr = Object.keys(s.owner).find((t) => s.owner[t] === pid);
+  const { toPlace } = s.turn;
+  const a = applyAction(s, pid, { type: 'place', terr, n: toPlace - 1, of: toPlace }).state;
+  assert.equal(a.turn.toPlace, 1);
+  // segundo envio feito com a tela antiga, que ainda mostrava tudo por colocar
+  assert.throws(() => applyAction(a, pid, { type: 'place', terr, n: 1, of: toPlace }), /conta mudou/);
+  assert.equal(applyAction(a, pid, { type: 'place', terr, n: 1, of: 1 }).state.turn.idx, 1);
+});

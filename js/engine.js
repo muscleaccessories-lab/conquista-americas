@@ -483,6 +483,8 @@ function doPlace(state, pid, a) {
   if (state.owner[a.terr] !== pid) fail('Esse território não é seu.');
   const n = a.n == null ? 1 : toInt(a.n, 'exércitos');
   if (n < 1) fail('Coloque pelo menos 1 exército.');
+  // Opcional: quantos quem enviou via faltando. Protege de envio repetido ou feito com a tela atrasada.
+  if (a.of != null && Number(a.of) !== state.turn.toPlace) fail('A conta mudou enquanto a sala respondia. Confira e coloque de novo.');
   if (n > state.turn.toPlace) fail(`Você só tem ${armiesWord(state.turn.toPlace)} para colocar.`);
   const room = placeableAt(state, a.terr);
   if (n > room) {
@@ -530,6 +532,7 @@ function doTrade(state, pid, a) {
   state.discard.push(...used);
   state.trades += 1;
   state.turn.free += value;
+  state.turn.traded = (state.turn.traded || 0) + value; // só para mostrar a conta do turno
   countToPlace(state);
   // Carta de território que é seu: +2 exércitos direto nele.
   const bonus = used.filter((c) => c.terr && state.owner[c.terr] === pid).map((c) => c.terr);
@@ -736,6 +739,7 @@ function startTurn(state) {
     conquered: false,
     pending: null,
     lastRoll: null,
+    traded: 0,
   });
   countToPlace(state);
   log(state, `Vez de ${p.name} (rodada ${state.turn.round}).`);

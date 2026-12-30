@@ -16,6 +16,11 @@ function check(cond, msg) { checks.push([!!cond, msg]); if (!cond) console.log('
 
 const SAFE = ':root{--sat:47px !important;--sab:34px !important}';
 
+async function confirmPass(page) {
+  await page.waitForSelector('.sheet-pass');
+  await page.waitForTimeout(450); // o botão ignora o toque que vem junto com a abertura
+  await page.click('#btn-confirm');
+}
 async function newPage(browser, base, ctxOpts, { safe = false } = {}) {
   const ctx = await browser.newContext({ ...ctxOpts, deviceScaleFactor: 1 });
   // bloqueia fontes externas para o teste não depender de rede
@@ -126,11 +131,31 @@ async function hostFlow(browser, base, dev, tag) {
   check(s.turn.round === 1 && s.turn.free === Math.floor(mine.length / 2), 'rodada 1 já é de reforço (metade dos territórios)');
   const before = s.turn.toPlace;
   await tapTerr(page, mine[0]);
+  await page.waitForSelector('#last-terr:not([data-empty])');
+  await tapTerr(page, mine[0]);
+  check((await page.textContent('#place-count')) === '2' && (await st(page)).turn.toPlace === before, 'toque no mapa só escolhe, sem colocar');
+  await tapTerr(page, mine[1]);
+  check((await page.textContent('#place-count')) === '1', 'outro território recomeça a escolha');
+  await page.click('#btn-place-cancel');
+  check(await page.locator('#btn-place[disabled]').count() === 1 && (await st(page)).turn.toPlace === before, 'Cancelar desfaz a escolha');
+  await tapTerr(page, mine[0]);
+  await page.click('#btn-place-more');
+  await page.click('#btn-place-less');
+  await page.dblclick('#btn-place');
   await waitFor(page, (n) => window.__app.state.turn.toPlace === n - 1, before);
-  check(true, 'toque soma +1');
-  await page.waitForSelector('#last-terr');
+  check((await st(page)).armies[mine[0]] === 2, 'Colocar confirma, uma vez só');
+  await tapTerr(page, mine[0]);
+  await page.waitForSelector('#last-terr:not([data-empty])');
   await shot(page, `${tag}-05-ultimo-territorio`);
-  await page.click('#btn-all');
+  check(new RegExp(`^Neste turno: ${mine.length} territórios ÷ 2 = ${Math.floor(mine.length / 2)}`).test(await page.textContent('#reinf-calc')), 'conta das tropas à vista');
+  if (await page.locator('#btn-all:not([disabled])').count()) await page.click('#btn-all');
+  await page.click('#btn-place');
+  await page.waitForSelector('.sheet-pass');
+  await shot(page, `${tag}-05b-confirmar-passar`);
+  await page.click('#btn-cancel');
+  check((await st(page)).turn.toPlace > 0 && (await st(page)).players[(await st(page)).turn.idx].id === 'p1', 'rodada 1: Voltar não passa a vez');
+  await page.click('#btn-place');
+  await confirmPass(page);
   // rodada 1: sem ataque nem movimento, a vez passa sozinha
   await waitFor(page, () => window.__app.state.players[window.__app.state.turn.idx].id !== 'p1');
   check(await page.locator('#btn-attack, #btn-end-attack, #btn-end-turn').count() === 0, 'rodada 1: a vez passa sem ataque nem movimento');
@@ -150,6 +175,8 @@ async function hostFlow(browser, base, dev, tag) {
     const el = document.querySelector(`[data-terr="${t}"]`);
     for (let i = 0; i < n; i++) el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   }, { t: m3[0], n: s.turn.toPlace + 4 });
+  check((await st(page)).turn.toPlace === s.turn.toPlace && (await page.textContent('#place-count')) === String(s.turn.toPlace), 'toques a mais param no que resta, sem colocar nada');
+  await page.click('#btn-place');
   await myTurn(page, 'attack');
   await page.waitForTimeout(200);
   check(await page.locator('.toast-error').count() === 0, 'toques rápidos no reforço não geram rajada de erros');
@@ -227,6 +254,13 @@ async function hostFlow(browser, base, dev, tag) {
   check(s.turn.phase === 'move' && s.turn.arrived[plan.to] === 6, 'vários movimentos; quem chegou fica marcado');
   await shot(page, `${tag}-13b-depois-de-mover`);
   await page.click('#btn-end-turn');
+  await page.waitForSelector('.sheet-pass');
+  await page.click('#btn-confirm', { delay: 0 }); // junto com a abertura: ignorado
+  check((await st(page)).turn.phase === 'move' && await page.locator('.sheet-pass').count() === 1, 'toque colado na abertura não confirma');
+  await page.click('#btn-cancel');
+  check((await st(page)).turn.phase === 'move', 'Voltar mantém a vez');
+  await page.click('#btn-end-turn');
+  await confirmPass(page);
   await waitFor(page, () => window.__app.state.players[window.__app.state.turn.idx].id !== 'p1');
   check((await st(page)).players[0].cards.length === 1, 'conquistou: ganhou uma carta');
   await page.waitForSelector('.panel-wait');
@@ -378,8 +412,10 @@ async function localFlow(browser, base, dev, tag) {
   const cur = s.players[s.turn.idx].id;
   const t = Object.keys(s.owner).find((k) => s.owner[k] === cur);
   await tapTerr(page, t);
-  await page.waitForSelector('#btn-all:not([disabled])');
-  await page.click('#btn-all');
+  await page.waitForSelector('#btn-place:not([disabled])');
+  if (await page.locator('#btn-all:not([disabled])').count()) await page.click('#btn-all');
+  await page.click('#btn-place');
+  await confirmPass(page);
   await page.waitForSelector('#btn-handoff');
   check((await page.textContent('.handoff-name')) === 'Rafael', 'passagem para o próximo humano');
   await ctx.close();

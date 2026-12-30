@@ -3,6 +3,7 @@
 // Serve para qualquer mapa: recebe a geometria (geo) e os dados (data) por parâmetro.
 
 import { PLAYER_COLORS } from './constants.js';
+import { regionShapes, regionInk, placeLabels } from './regions.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const MIN_K = 1;
@@ -13,6 +14,8 @@ const DOUBLE_TAP_DIST = 30;
 const BADGE_R = 14; // raio do selo em px de tela
 const BADGE_HIT = 22; // raio da área de toque do selo (44 px de diâmetro)
 const NAME_ZOOM = 2; // nomes dos territórios aparecem a partir deste zoom
+const REGION_FONT = 11; // letra da plaquinha da região, em px de tela
+const REGION_ROW = 13; // altura de cada linha da plaquinha
 const MIN_BADGE = 0.62; // menor escala do selo quando os territórios ficam apertados
 
 function el(tag, attrs, parent) {
@@ -30,6 +33,12 @@ function ensureStylesheet() {
   link.href = new URL('../css/map.css', import.meta.url).href;
   link.setAttribute('data-cm-map', '');
   document.head.appendChild(link);
+}
+
+// Texto claro ou escuro sobre a cor do jogador.
+function inkOn(hex) {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return (r * 299 + g * 587 + b * 114) / 1000 > 150 ? '#1c2026' : '#ffffff';
 }
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -60,10 +69,23 @@ export function createMap(container, { geo, data, name = '' }) {
   for (const l of decor.links || []) {
     el('path', { class: 'cm-link', d: l.d, 'data-a': l.a, 'data-b': l.b, fill: 'none', 'vector-effect': 'non-scaling-stroke' }, linksG);
   }
+  // Contorno colorido de cada região, por baixo da terra: só aparece no mar, em volta da costa.
+  const regionList = data.REGIONS || [];
+  const shapes = regionShapes(geo, data);
+  const haloG = el('g', { class: 'cm-halo-layer' }, view);
+  for (const r of regionList) {
+    el('path', { class: 'cm-halo', d: shapes.outline[r.id], stroke: regionInk(r.tint, 0.58, 0.55), 'data-halo': r.id, 'vector-effect': 'non-scaling-stroke' }, haloG);
+  }
   const landG = el('g', { class: 'cm-land' }, view);
   const dimG = el('g', { class: 'cm-dim-layer' }, view);
+  // Fronteira entre regiões vizinhas: linha escura com margem branca, visível sobre qualquer cor de jogador.
+  const borderG = el('g', { class: 'cm-border-layer' }, view);
+  el('path', { class: 'cm-region-casing', d: shapes.borders, 'vector-effect': 'non-scaling-stroke' }, borderG);
+  el('path', { class: 'cm-region-line', d: shapes.borders, 'vector-effect': 'non-scaling-stroke' }, borderG);
   const outlineG = el('g', { class: 'cm-outline-layer' }, view);
+  const regionHi = el('path', { class: 'cm-region-hi', d: '', 'vector-effect': 'non-scaling-stroke' }, outlineG);
   const waveG = el('g', { class: 'cm-wave-layer' }, view);
+  const labelG = el('g', { class: 'cm-region-labels', 'aria-hidden': 'true' }, view);
   const badgeG = el('g', { class: 'cm-badges' }, view);
 
   const T = {}; // id -> { path, dim, outline, badge, ring, mine, num, name, x, y, last:{} }
@@ -88,6 +110,86 @@ export function createMap(container, { geo, data, name = '' }) {
     T[t.id] = { t, path, dim, outline, badge, core, ring, mine, num, x, y, d: shape.d, last: {} };
   }
   container.appendChild(svg);
+
+  // ---------- Plaquinhas das regiões: nome e bônus ----------
+  const textWidth = (() => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    if (ctx) ctx.font = `700 ${REGION_FONT}px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif`;
+    return (t) => (ctx ? ctx.measureText(t).width : t.length * 6.4);
+  })();
+  // Nome em duas linhas, o mais equilibradas possível.
+  function twoLines(words) {
+    let best = null;
+    for (let i = 1; i < words.length; i++) {
+      const l = [words.slice(0, i).join(' '), words.slice(i).join(' ')];
+      const w = Math.max(...l.map(textWidth));
+      if (!best || w < best.w) best = { l, w };
+    }
+    return best && best.l;
+  }
+  const L = {}; // região -> { g, link, box, options, … }
+  for (const r of regionList) {
+    const bonus = `+${r.bonus}`;
+    const lines = [[r.name], twoLines(r.name.split(' '))].filter(Boolean);
+    const options = lines.map((l) => ({
+      lines: l,
+      nameW: Math.max(...l.map(textWidth)),
+      w: Math.max(...l.map(textWidth)) + textWidth(bonus) + 19,
+      h: l.length * REGION_ROW + 6,
+    }));
+    const link = el('path', { class: 'cm-region-link', stroke: regionInk(r.tint, 0.42), 'vector-effect': 'non-scaling-stroke' }, labelG);
+    const g = el('g', { class: 'cm-region-label', 'data-region': r.id }, labelG);
+    L[r.id] = { r, bonus, options, link, g, ink: regionInk(r.tint, 0.33, 0.6), line: regionInk(r.tint, 0.42), pos: null, owner: null };
+  }
+
+  function drawLabel(l) {
+    const { box } = l.pos;
+    l.g.replaceChildren();
+    const fill = l.owner || '#ffffff';
+    const ink = l.owner ? inkOn(l.owner) : null;
+    el('rect', { class: 'cm-region-pill', x: -box.w / 2, y: -box.h / 2, width: box.w, height: box.h, rx: 6, fill, stroke: l.line }, l.g);
+    const y0 = (-(box.lines.length - 1) * REGION_ROW) / 2;
+    box.lines.forEach((t, i) => {
+      el('text', { class: 'cm-region-name', x: -box.w / 2 + 7, y: y0 + i * REGION_ROW, dy: '0.36em', fill: ink || '#1c2026' }, l.g).textContent = t;
+    });
+    el('text', { class: 'cm-region-bonus', x: box.w / 2 - 7, y: 0, dy: '0.36em', 'text-anchor': 'end', fill: ink || l.ink }, l.g).textContent = l.bonus;
+  }
+
+  // Presas a pontos do mapa, as plaquinhas acompanham qualquer mudança de tamanho; o melhor lugar
+  // só é procurado de novo quando a tela para de mudar.
+  let labelKey = '';
+  let labelTimer = null;
+  const areaKey = () => [vis.x, vis.y, vis.w, vis.h].map((v) => Math.round(v)).join();
+  function queueLabels() {
+    clearTimeout(labelTimer);
+    if (!labelKey) layoutLabels();
+    else if (areaKey() !== labelKey) labelTimer = setTimeout(() => { layoutLabels(); applyView(); }, 180);
+  }
+  function layoutLabels() {
+    if (!regionList.length || !svg.clientWidth) return;
+    labelKey = areaKey();
+    const placed = placeLabels({
+      regions: regionList.map((r) => r.id),
+      points: shapes.points,
+      coast: shapes.coast,
+      badges: Object.values(T).map((t) => ({ x: (t.x - vis.x) / upp, y: (t.y - vis.y) / upp, region: t.t.region })),
+      badgeR: BADGE_R * badgeFactor(1) + 2,
+      area: { x: 0, y: 0, w: vis.w / upp, h: vis.h / upp },
+      toPx: (x, y) => [(x - vis.x) / upp, (y - vis.y) / upp],
+      boxes: Object.fromEntries(regionList.map((r) => [r.id, L[r.id].options])),
+    });
+    for (const r of regionList) {
+      const l = L[r.id];
+      const p = placed[r.id];
+      l.pos = p ? { x: p.x * upp + vis.x, y: p.y * upp + vis.y, box: p.box } : null;
+      l.g.style.display = p ? '' : 'none';
+      // longe da região: um fio liga a plaquinha a ela
+      l.link.setAttribute('d', p && p.d > 9 ? `M${l.pos.x} ${l.pos.y}L${p.at[0] * upp + vis.x} ${p.at[1] * upp + vis.y}` : '');
+      if (p) drawLabel(l);
+    }
+    lastLabelScale = 0;
+  }
+  let lastLabelScale = 0;
 
   // Distância de cada selo ao vizinho mais próximo, em unidades do viewBox.
   const gaps = Object.values(T).map((a) => Math.min(...Object.values(T).filter((b) => b !== a).map((b) => Math.hypot(a.x - b.x, a.y - b.y)))).sort((a, b) => a - b);
@@ -123,6 +225,10 @@ export function createMap(container, { geo, data, name = '' }) {
     upp = Math.max(vbW / aw, vbH / ah);
     // Zoom máximo que separa até os dois selos mais próximos.
     maxK = clamp((BADGE_R * 2.4 * upp) / minGap, BASE_MAX_K, 9);
+    // traço das regiões acompanha o tamanho do mapa na tela (mais fino no iPhone)
+    const halo = clamp(Math.min(vbW, vbH * 1.3) / upp / 65, 6, 9);
+    svg.style.setProperty('--cm-halo', `${halo.toFixed(1)}px`);
+    svg.style.setProperty('--cm-line', `${clamp(halo / 3, 2.3, 2.8).toFixed(1)}px`);
     // área livre (sem HUD) onde o mapa inteiro cabe com zoom 1
     vis = { x: vbX - (aw * upp - vbW) / 2, y: vbY - (ah * upp - vbH) / 2, w: aw * upp, h: ah * upp };
     // o viewBox cobre a tela toda, com a área livre na posição certa
@@ -153,6 +259,11 @@ export function createMap(container, { geo, data, name = '' }) {
       lastBadgeScale = s;
       const sf = s.toFixed(5);
       for (const id in T) T[id].badge.setAttribute('transform', `translate(${T[id].x} ${T[id].y}) scale(${sf})`);
+    }
+    const ls = upp / k;
+    if (Math.abs(ls - lastLabelScale) > 1e-6) {
+      lastLabelScale = ls;
+      for (const id in L) if (L[id].pos) L[id].g.setAttribute('transform', `translate(${L[id].pos.x} ${L[id].pos.y}) scale(${ls.toFixed(5)})`);
     }
     svg.classList.toggle('is-zoomed', k >= NAME_ZOOM - 0.01);
     svg.dataset.zoom = k.toFixed(3);
@@ -312,6 +423,18 @@ export function createMap(container, { geo, data, name = '' }) {
     return null;
   }
 
+  // Plaquinha de região sob o dedo (um selo por baixo do dedo tem preferência).
+  let regionCb = null;
+  function regionAt(cx, cy) {
+    const hit = document.elementFromPoint(cx, cy);
+    const label = hit && hit.closest && hit.closest('[data-region]');
+    if (!label || !svg.contains(label)) return null;
+    const c = svgToContent(clientToSvg(cx, cy));
+    const r = (BADGE_R * badgeFactor(k) + 2) * (upp / k);
+    if (Object.values(T).some((t) => Math.hypot(t.x - c.x, t.y - c.y) <= r)) return null;
+    return label.getAttribute('data-region');
+  }
+
   function startGesture() {
     const pts = [...pointers.values()];
     if (pts.length === 1) {
@@ -397,7 +520,13 @@ export function createMap(container, { geo, data, name = '' }) {
     }
     gesture = null;
     if (e.type === 'pointercancel' || !g || !g.tap || g.mode !== 'idle') return;
-    const id = hitTest(p.x, p.y);
+    const region = regionAt(p.x, p.y);
+    const id = region ? null : hitTest(p.x, p.y);
+    if (region && regionCb) {
+      lastTap = null;
+      regionCb(region);
+      return;
+    }
     const now = performance.now();
     if (!id) {
       // duplo toque no mar alterna o zoom no ponto
@@ -445,6 +574,7 @@ export function createMap(container, { geo, data, name = '' }) {
   let ro = null;
   const onResize = () => {
     measure();
+    queueLabels();
     lastBadgeScale = 0;
     applyView();
   };
@@ -520,6 +650,15 @@ export function createMap(container, { geo, data, name = '' }) {
         r.path.classList.toggle('is-mine', isMine);
       });
     }
+    for (const id in L) {
+      const l = L[id];
+      const owners = new Set(territories.filter((t) => t.region === id).map((t) => owner[t.id]));
+      const color = owners.size === 1 ? playerColor(state, [...owners][0]) : null;
+      if (color !== l.owner) {
+        l.owner = color;
+        if (l.pos) drawLabel(l);
+      }
+    }
     // contorno do selecionado por cima dos alvos
     const sel = selected && T[selected];
     if (sel && outlineG.lastChild !== sel.outline) outlineG.appendChild(sel.outline);
@@ -561,6 +700,22 @@ export function createMap(container, { geo, data, name = '' }) {
     setTimeout(() => p.remove(), ms + 40);
   }
 
+  // Mostra até onde vai uma região: contorno forte nela e o resto do mapa esmaecido.
+  let hiTimer = null;
+  function showRegion(id, ms = 4000) {
+    clearTimeout(hiTimer);
+    const on = !!(id && shapes.outline[id]);
+    svg.classList.toggle('has-region', on);
+    regionHi.setAttribute('d', on ? shapes.outline[id] : '');
+    for (const t of Object.values(T)) t.dim.classList.toggle('is-out', on && t.t.region !== id);
+    if (on) {
+      outlineG.appendChild(regionHi);
+      hiTimer = setTimeout(() => showRegion(null), ms);
+    }
+  }
+
+  function onRegion(cb) { regionCb = cb; }
+
   function onTap(cb) {
     if (typeof cb === 'function') tapCbs.push(cb);
     return () => {
@@ -570,6 +725,8 @@ export function createMap(container, { geo, data, name = '' }) {
   }
 
   function destroy() {
+    clearTimeout(hiTimer);
+    clearTimeout(labelTimer);
     stopAnim();
     if (mo) mo.disconnect();
     if (ro) ro.disconnect();
@@ -580,6 +737,8 @@ export function createMap(container, { geo, data, name = '' }) {
   return {
     render,
     onTap,
+    onRegion,
+    showRegion,
     focus,
     fit,
     undoFit,

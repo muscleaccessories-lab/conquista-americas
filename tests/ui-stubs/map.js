@@ -48,6 +48,8 @@ export function createMap(container, { data: { TERRITORIES, REGIONS } }) {
       }
     },
     onTap(cb) { tapCb = cb; },
+    onRegion() {},
+    showRegion() {},
     // peças que os efeitos (fx.js) usam
     el: svg,
     pointOf(id) {

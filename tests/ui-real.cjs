@@ -87,17 +87,77 @@ async function play(browser, base, mapId, tag, dev) {
         .map((t) => ({ from: t.id, foes: t.adj.filter((n) => s.owner[n] !== 'p1') })).sort((a, b) => b.foes.length - a.foes.length)[0];
     });
     const before = (await state()).turn.toPlace;
+    const first = await page.locator(`.cm-badge[data-terr="${pick.from}"] .cm-badge-ring`).boundingBox();
     await tap(pick.from);
+    await page.waitForTimeout(400);
+    check((await state()).turn.toPlace === before, 'tocar no mapa não coloca sozinho');
+    await shot('01b-escolha');
+    // o mapa não sai do lugar: tocar de novo no mesmo ponto soma mais um
+    const at0 = await page.locator(`.cm-badge[data-terr="${pick.from}"] .cm-badge-ring`).boundingBox();
+    if (dev.hasTouch) await page.touchscreen.tap(at0.x + at0.width / 2, at0.y + at0.height / 2); else await page.mouse.click(at0.x + at0.width / 2, at0.y + at0.height / 2);
+    await page.waitForTimeout(250);
+    const at1 = await page.locator(`.cm-badge[data-terr="${pick.from}"] .cm-badge-ring`).boundingBox();
+    check((await page.textContent('#place-count')) === '2' && Math.hypot(at0.x - at1.x, at0.y - at1.y) < 1.5 && Math.hypot(at0.x - first.x, at0.y - first.y) < 1.5, 'mapa parado entre os toques; o segundo soma 1');
+    await page.click('#btn-place-less');
+    await page.click('#btn-place');
     await page.waitForTimeout(400);
     check((await state()).turn.toPlace === before - 1, `toque real no mapa soma 1 em ${pick.from}`);
     await shot('02-apos-toque');
+    // o sorteio pode dar uma região inteira: esse bônus só entra nela
+    const placeRegional = async () => {
+      for (;;) {
+        const t = await page.evaluate(async () => {
+          const { getMap } = await import('/js/maps/index.js');
+          const x = window.__conquista.state;
+          if (x.players[x.turn.idx].id !== 'p1' || x.turn.phase !== 'reinforce') return null;
+          const r = Object.keys(x.turn.regional)[0];
+          return r && x.turn.toPlace > x.turn.regional[r] - 1 ? getMap(x.mapId).data.TERRITORIES.find((q) => q.region === r).id : null;
+        });
+        if (!t || (await state()).turn.free > 0) return;
+        await tap(t);
+        if (await page.locator('#btn-all:not([disabled])').count()) await page.click('#btn-all');
+        await page.click('#btn-place');
+        await page.waitForTimeout(400);
+        if (await page.locator('.sheet-pass').count()) { await page.waitForTimeout(450); await page.click('#btn-confirm'); return; }
+      }
+    };
+    // regiões: todas as plaquinhas à vista, dentro da tela, sem cobrir selo nem outra plaquinha
+    const labels = await page.evaluate(() => {
+      const box = (e) => e.getBoundingClientRect();
+      const L = [...document.querySelectorAll('.cm-region-label')].map((g) => ({ id: g.dataset.region, b: box(g) }));
+      const B = [...document.querySelectorAll('.cm-badge-ring')].map(box);
+      const p = box(document.getElementById('panel')); const top = box(document.querySelector('.hud-top')).bottom;
+      const hit = (a, b, m) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > m && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > m;
+      return L.filter(({ id, b }) => !b.width || b.left < 0 || b.right > innerWidth || b.top < top - 1 || hit(b, p, 0) || B.some((x) => hit(b, x, 4)) || L.some((o) => o.id !== id && hit(b, o.b, 0))).map((x) => x.id);
+    });
+    check(!labels.length, `plaquinhas das regiões legíveis ${labels.join(', ')}`);
+    const lb = await page.locator('.cm-region-label').first().boundingBox();
+    if (dev.hasTouch) await page.touchscreen.tap(lb.x + 9, lb.y + lb.height / 2); else await page.mouse.click(lb.x + 9, lb.y + lb.height / 2);
+    await page.waitForTimeout(300);
+    check(await page.locator('.cm-map.has-region').count() === 1 && await page.locator('.toast').count() > 0, 'toque na plaquinha destaca a região');
+    await shot('02b-regiao');
+    await page.click('#btn-menu');
+    await page.click('#menu-regions');
+    await page.waitForTimeout(350);
+    await shot('02c-lista-regioes');
+    await page.keyboard.press('Escape');
+    await tap(pick.from);
     await page.click('#btn-all');
+    await page.click('#btn-place');
+    await page.waitForTimeout(500);
+    if (await page.locator('.sheet-pass').count()) {
+      await shot('02d-passar-a-vez');
+      await page.click('#btn-confirm');
+    } else await placeRegional();
     await myTurn('reinforce'); // rodada 2
     await page.waitForTimeout(1700);
     if ((await state()).owner[pick.from] === 'p1') {
       await tap(pick.from);
-      await page.waitForSelector('#btn-all');
+      await page.waitForSelector('#btn-place:not([disabled])');
       if (await page.locator('#btn-all:not([disabled])').count()) await page.click('#btn-all');
+      await page.click('#btn-place');
+      await page.waitForTimeout(400);
+      await placeRegional();
     }
     await page.waitForTimeout(400);
     let s = await state();

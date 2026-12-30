@@ -58,6 +58,7 @@ const ICONS = {
   exit: `<svg ${S} viewBox="0 0 24 24"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M10 8l-4 4 4 4M6 12h10"/></svg>`,
   skip: `<svg ${S} viewBox="0 0 24 24"><path d="M6 6l8 6-8 6V6zM18 6v12"/></svg>`,
   sound: `<svg ${S} viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"/></svg>`,
+  map: `<svg ${S} viewBox="0 0 24 24"><path d="M4 6.5l5-2 6 2 5-2v13l-5 2-6-2-5 2zM9 4.5v13M15 6.5v13"/></svg>`,
   book: `<svg ${S} viewBox="0 0 24 24"><path d="M12 6.5C10 5 7.5 4.5 4 4.5v13.5c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4.5c-3.5 0-6 .5-8 2zM12 6.5V20"/></svg>`,
   clock: `<svg ${S} viewBox="0 0 24 24"><circle cx="12" cy="12.5" r="8"/><path d="M12 8v4.5l3 1.8"/></svg>`,
   bolt: `<svg ${S} viewBox="0 0 24 24"><path d="M13 3 5.5 13.5H12L11 21l7.5-10.5H12z"/></svg>`,
@@ -935,6 +936,7 @@ export function createGameScreen(root, cb) {
             h('span', { class: 'big-label' }, m.toPlace === 1 ? 'exército para colocar' : 'exércitos para colocar')),
           h('button', { type: 'button', class: `chip-btn${m.mustTrade ? ' is-warn' : m.canTrade ? ' is-ready' : ''}`, id: 'btn-panel-cards', onClick: () => cb.onCards() },
             icon('cards'), h('span', null, m.canTrade ? 'Trocar' : 'Cartas'), h('span', { class: 'chip-count' }, m.cardsCount))));
+        if (m.calc) els.push(calcLine(m.calc));
         if (m.regional.length) {
           els.push(h('ul', { class: 'quota', id: 'reinf-detail' },
             h('li', { class: `quota-item${m.free ? '' : ' is-spent'}` }, h('strong', null, m.free), ' em qualquer território'),
@@ -944,16 +946,25 @@ export function createGameScreen(root, cb) {
           els.push(h('div', { class: 'notice notice-warn', id: 'must-trade' },
             h('p', null, `Você tem ${m.cardsCount} cartas. Troque 3 antes de colocar exércitos.`),
             button('Trocar cartas', () => cb.onCards(), { variant: 'primary', cls: 'btn-sm' })));
-        } else if (m.last) {
-          els.push(h('div', { class: 'last-terr', id: 'last-terr' },
-            h('span', { class: 'last-name' }, dot(m.last.color, 'dot'), h('span', null, m.last.name), h('strong', { class: 'last-n' }, m.last.armies)),
-            h('span', { class: 'last-actions' },
-              button('+5', () => cb.onPlaceBulk(5), { variant: 'secondary', cls: 'btn-sm', disabled: m.last.room < 2, attrs: { id: 'btn-plus5', 'aria-label': `Colocar mais 5 em ${m.last.name}` } }),
-              button('Tudo', () => cb.onPlaceBulk('all'), { variant: 'secondary', cls: 'btn-sm', disabled: m.last.room < 1, attrs: { id: 'btn-all', 'aria-label': `Colocar tudo que cabe em ${m.last.name}` } }))));
         } else {
-          els.push(h('p', { class: 'hint' }, m.firstRound
-            ? 'Primeira rodada: cada um só coloca exércitos. Toque num território seu para somar 1.'
-            : 'Toque num território seu. Cada toque soma 1 exército.'));
+          // Tocar no mapa só escolhe: os exércitos entram quando a pessoa confirma em Colocar.
+          // Sem escolha, os controles ficam no lugar, desligados: o painel não muda de altura e o
+          // mapa não se mexe debaixo do dedo de quem toca de novo para somar mais um.
+          const { name = '', armies = 0, color, room = 0, n = 0 } = m.last || {};
+          els.push(
+            h('div', { class: 'last-terr', id: 'last-terr', 'data-empty': m.last ? null : '' },
+              h('span', { class: 'last-name' }, m.last ? dot(color, 'dot') : null,
+                h('span', { class: 'last-text' },
+                  h('span', null, m.last ? name : 'Toque num território seu'),
+                  h('span', { class: 'last-n', id: 'place-preview' }, m.last ? `de ${armies} para ${armies + n}` : 'e escolha quantos entram'))),
+              h('span', { class: 'last-actions' },
+                iconButton('minus', 'Menos um', () => cb.onPlaceCount(n - 1), { class: 'stepper-btn', attrs: { id: 'btn-place-less', disabled: n <= 1 } }),
+                h('output', { class: 'last-count', id: 'place-count', 'aria-label': 'Exércitos escolhidos' }, n),
+                iconButton('plus', 'Mais um', () => cb.onPlaceCount(n + 1), { class: 'stepper-btn', attrs: { id: 'btn-place-more', disabled: n >= room } }))),
+            h('div', { class: 'btn-row btn-row-3' },
+              button('Cancelar', () => cb.onPlaceCount(0), { variant: 'secondary', disabled: !m.last, attrs: { id: 'btn-place-cancel' } }),
+              button('Tudo', () => cb.onPlaceCount(room), { variant: 'secondary', disabled: n >= room, attrs: { id: 'btn-all', 'aria-label': `Escolher tudo que cabe em ${name}` } }),
+              button(n ? `Colocar ${n}` : 'Colocar', () => cb.onPlace(), { variant: 'primary', disabled: !m.last, attrs: { id: 'btn-place', 'aria-label': n ? `Colocar ${n} em ${name}` : 'Colocar' } })));
         }
         return { head: els };
       }
@@ -1184,6 +1195,34 @@ export function cardsSheet({ cards, value, canTrade, mustTrade, reason, suggesti
 }
 
 // Regras em palavras nossas (docs/SPEC-V2.md, R1 a R15).
+// Conta dos exércitos do turno: metade dos territórios, mais regiões completas, mais cartas.
+function calcText(c) {
+  const half = Math.floor(c.count / 2);
+  const main = `${c.count} ${c.count === 1 ? 'território' : 'territórios'} ÷ 2 = ${half}`;
+  return [half < c.base ? `${main}, vale o mínimo de ${c.base}` : c.count % 2 ? `${main} (arredondado)` : main,
+    ...c.regions.map((r) => `${r.name} +${r.bonus}`),
+    ...(c.trade ? [`cartas +${c.trade}`] : [])].join(' · ');
+}
+const calcLine = (c) => h('p', { class: 'calc', id: 'reinf-calc' }, `Neste turno: ${calcText(c)}`);
+
+// Regiões do mapa: bônus, territórios que compõem cada uma e quanto a pessoa já tem.
+export function regionsSheet({ regions, calc, onShow }) {
+  return {
+    title: 'Regiões e bônus',
+    subtitle: 'Quem começa a vez com a região inteira recebe o bônus',
+    content: h('div', { class: 'stack' },
+      calc ? h('p', { class: 'calc calc-box', id: 'regions-calc' }, h('strong', null, `Com o que você tem agora: ${calc.total} por turno`), h('br'), calcText(calc)) : null,
+      h('div', { class: 'regions' }, regions.map((r) => h('button', { type: 'button', class: 'region-row', 'data-region-row': r.id, 'aria-label': `Ver ${r.name} no mapa`, onClick: () => onShow(r.id) },
+        h('span', { class: 'region-head' },
+          h('span', { class: 'region-swatch', style: `background:${r.ink}`, 'aria-hidden': 'true' }),
+          h('span', { class: 'region-name' }, r.name),
+          r.mine == null ? null : h('span', { class: `region-count${r.mine === r.terrs.length ? ' is-full' : ''}` }, `${r.mine} de ${r.terrs.length}`),
+          h('strong', { class: 'region-bonus' }, `+${r.bonus}`)),
+        h('span', { class: 'region-terrs' }, r.terrs.map((t) => h('span', { class: 'region-terr' }, dot(t.color, 'dot'), t.name))))))),
+    cls: 'sheet-regions',
+  };
+}
+
 export function rulesSheet() {
   const part = (title, ...items) => h('section', { class: 'rule' }, h('h3', { class: 'rule-title' }, title), h('ul', { class: 'rule-list' }, items.map((t) => h('li', null, t))));
   const sym = (s) => h('span', { class: `rule-sym card-${s}` }, cardSymbol(s, 30), h('span', null, SYMBOL_NAMES[s]));
@@ -1200,8 +1239,8 @@ export function rulesSheet() {
         'A ordem e os territórios são sorteados, com 1 exército em cada.',
         'Na primeira rodada todo mundo só coloca exércitos.'),
       part('Reforço',
-        'Você recebe metade do número de territórios que tem, com mínimo de 3, e coloca onde quiser.',
-        'Região completa rende exércitos extras, que só podem ficar nela.',
+        'Você recebe metade do número de territórios que tem, com mínimo de 3, e coloca onde quiser: toque no território, escolha quantos e confirme em Colocar.',
+        'Região completa rende exércitos extras, que só podem ficar nela. No mapa, a linha escura separa as regiões e a plaquinha traz o nome e o bônus; toque nela para ver até onde a região vai.',
         'Com tempo por turno: se ele acabar, o jogo coloca os exércitos que faltam e passa a vez.'),
       part('Ataque',
         'Saia de um território com 2 ou mais exércitos contra um vizinho inimigo. Pode atacar quantas vezes quiser.',
@@ -1210,7 +1249,8 @@ export function rulesSheet() {
         'Ao conquistar, entram de 1 a 3 exércitos, no máximo o número de dados que você rolou.'),
       part('Movimento',
         'Depois dos ataques, passe exércitos entre territórios vizinhos seus.',
-        'Faça quantos movimentos quiser, mas cada exército anda uma vez por turno e sempre fica 1 na origem.'),
+        'Faça quantos movimentos quiser, mas cada exército anda uma vez por turno e sempre fica 1 na origem.',
+        'O jogo sempre pede confirmação antes de você passar a vez.'),
       h('section', { class: 'rule' },
         h('h3', { class: 'rule-title' }, 'Cartas'),
         h('div', { class: 'rule-syms' }, ['sol', 'montanha', 'onda', 'coringa'].map(sym)),
@@ -1260,14 +1300,16 @@ export function menuSheet({ items, sound, fast, onSound, onFast }) {
   };
 }
 
-export function confirmSheet({ title, text, confirm, onConfirm, danger }) {
+// guard: ignora o toque que chega junto com a abertura (toque duplo no botão que abriu a folha).
+export function confirmSheet({ title, text, confirm, onConfirm, danger, cancel = 'Cancelar', guard = 0, cls = '' }) {
+  const openedAt = performance.now();
   return {
     title,
     content: h('p', { class: 'muted' }, text),
     footer: h('div', { class: 'btn-row' },
-      button('Cancelar', () => closeSheet(), { variant: 'secondary', cls: 'btn-lg' }),
-      button(confirm, onConfirm, { variant: danger ? 'danger' : 'primary', cls: 'btn-lg', attrs: { id: 'btn-confirm' } })),
-    cls: 'sheet-confirm',
+      button(cancel, () => closeSheet(), { variant: 'secondary', cls: 'btn-lg', attrs: { id: 'btn-cancel' } }),
+      button(confirm, () => { if (performance.now() - openedAt >= guard) onConfirm(); }, { variant: danger ? 'danger' : 'primary', cls: 'btn-lg', attrs: { id: 'btn-confirm' } })),
+    cls: `sheet-confirm ${cls}`,
   };
 }
 

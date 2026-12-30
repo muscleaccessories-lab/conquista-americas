@@ -9,7 +9,7 @@ Proibido copiar texto de manual, lista de territórios, lista de objetivos, form
 
 R1. 3 a 6 jogadores é o recomendado; 2 continua permitido (mostrar "melhor com 3 ou mais"). Ordem dos jogadores sorteada no início.
 R2. Territórios sorteados em rodízio, 1 exército em cada. NÃO existe mais fase `setup` nem exércitos extras iniciais.
-R3. Rodada 1: cada jogador recebe os exércitos normais e só coloca. Sem ataque, sem movimento e sem carta. Depois de colocar, a vez passa sozinha.
+R3. Rodada 1: cada jogador recebe os exércitos normais e só coloca. Sem ataque, sem movimento e sem carta. Depois de colocar, a vez passa (a tela pede confirmação antes do último envio).
 R4. Exércitos por turno = floor(territórios / 2), mínimo 3. São livres: vão em qualquer território seu.
 R5. Bônus de região inteira: esses exércitos SÓ podem ser colocados naquela região. Valem no início do turno. O bônus de cada região fica nos dados do mapa.
 R6. Ataque: origem sua com 2+ exércitos contra vizinho inimigo. Ataque rola 1 a min(3, exércitos-1) dados. DEFESA ROLA min(3, exércitos) DADOS.
@@ -58,3 +58,9 @@ O anfitrião escolhe o mapa na sala de espera; o modo local, na configuração.
 Referências de "game feel" (skill game-feel, repositório gamedev-skills/awesome-gamedev-agent-skills, Apache-2.0; reimplementar, não copiar código):
 2 a 3 respostas por evento; curvas com desaceleração, nunca lineares; três níveis (pequeno, médio, grande): tremor 0,15 / 0,4 / 0,8 com decaimento 1,2/s e deslocamento proporcional ao quadrado;
 pausa de impacto 0 / 50 / 120 ms; 0 / 6 / 30 partículas; "pop" que volta em ~180 ms. Ações rotineiras ficam no nível pequeno.
+
+## Ajustes de 30/dez (primeira rodada de feedback)
+- Limites das regiões: `js/regions.js` calcula as fronteiras da geometria; linha escura por terra, contorno colorido na costa e plaquinha com nome e bônus (toque destaca a região). Lista completa em Mais opções, Regiões e bônus.
+- O painel mostra a conta do turno: territórios ÷ 2, regiões completas e cartas (`turn.traded`).
+- Tocar no mapa no reforço só escolhe; os exércitos entram em Colocar. A ação `place` leva `of` (quanto a tela mostrava faltando) e é recusada se a conta mudou.
+- Passar a vez sempre pede confirmação, menos quando o relógio esgota.
