@@ -270,7 +270,7 @@ export function renderHome(root, { name, resume, onName, onCreate, onJoin, onLoc
       h('div', { class: 'home-brand' },
         brandMark(),
         h('h1', { class: 'home-title' }, 'Conquista das Américas'),
-        h('p', { class: 'home-lede' }, 'Estratégia por turnos do Alasca à Patagônia. Jogue com amigos pelo celular, cada um no seu aparelho.')),
+        h('p', { class: 'home-lede' }, 'Estratégia por turnos do Alasca à Patagônia. Jogue com amigos pelo celular ou PC, cada um no seu aparelho.')),
       resume ? h('button', { type: 'button', class: 'resume', id: 'btn-resume', onClick: () => onResume(resume) },
         h('span', { class: 'resume-text' },
           h('span', { class: 'resume-title' }, 'Voltar para a sala ', h('strong', null, resume.code)),
@@ -286,7 +286,7 @@ export function renderHome(root, { name, resume, onName, onCreate, onJoin, onLoc
         h('h2', { class: 'group-title' }, 'Neste aparelho'),
         h('p', { class: 'group-note' }, 'Jogar neste aparelho funciona sem outras pessoas.'),
         h('div', { class: 'list' },
-          row('device', 'Jogar neste aparelho', 'De 2 a 6 pessoas passando o mesmo iPhone ou iPad', () => onLocal(getName()), 'btn-local'),
+          row('device', 'Jogar neste aparelho', 'De 2 a 6 pessoas passando o mesmo aparelho', () => onLocal(getName()), 'btn-local'),
           row('chip', 'Contra o computador', 'Você contra 1 a 5 adversários automáticos', () => onBots(getName()), 'btn-bots'))),
       h('p', { class: 'home-foot' }, 'Jogo original. Mapa com 29 territórios em 5 regiões.'))));
 }
@@ -549,10 +549,12 @@ export function createGameScreen(root, cb) {
     const fromBottom = pr.width > vw * 0.7 || vh >= vw;
     const bottom = fromBottom ? Math.max(0, Math.round(vh - pr.top)) : 0;
     const left = fromBottom ? 0 : Math.round(pr.right);
+    // tela larga (PC): sobra espaço dos dois lados, então o mapa fica no centro
+    const right = left && vw - 2 * left >= vh * 0.6 ? left : 0;
     mapEl.style.setProperty('--hud-top', `${top}px`);
     mapEl.style.setProperty('--hud-bottom', `${bottom}px`);
     mapEl.style.setProperty('--hud-left', `${left}px`);
-    mapEl.dataset.hudInsets = `${top},0,${bottom},${left}`;
+    mapEl.dataset.hudInsets = `${top},${right},${bottom},${left}`;
   };
   let ro = null;
   if (typeof ResizeObserver === 'function') {

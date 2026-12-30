@@ -435,7 +435,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     if (!runner) players = players.filter((x) => x.id !== id);
     else {
       const p = players.find((x) => x.id === id);
-      if (p) { p.online = false; p.offlineSince = Date.now(); }
+      if (p) { p.online = false; p.offlineSince = Date.now(); p.gone = true; } // não entra na próxima partida
     }
     broadcastLobby();
     entry.conn.close();
@@ -467,6 +467,7 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
     }
     p.online = true;
     p.offlineSince = null;
+    p.gone = false;
     entry.pid = p.id;
     entry.conn.send({ t: 'welcome', playerId: p.id });
     broadcastLobby();
@@ -564,6 +565,10 @@ export async function createHost({ name, resume = true, transport, botDelay = BO
       if (runner && runner.full.turn.phase !== 'over') throw new Error('A partida já começou.');
       if (players.length < 2) throw new Error('São precisos pelo menos 2 jogadores.');
       if (runner) { runner.stop(); runner = null; }
+      // Quem saiu na tela final fica fora; se faltar gente, o computador assume o lugar.
+      const staying = players.filter((x) => !x.gone);
+      if (staying.length >= 2) players = staying;
+      else for (const x of players) if (x.gone) Object.assign(x, { isBot: true, token: null, online: true, offlineSince: null, gone: false });
       startRunner(createGame({
         players: players.map(({ id, name: n, isBot }) => ({ id, name: n, isBot })),
         mode,
@@ -706,6 +711,13 @@ export async function joinRoom(rawCode, { name, transport, reconnectWindowMs = R
         if (msg.t === 'welcome') {
           welcomed = true;
           clearTimeout(timer);
+          if (left) {
+            // Saiu enquanto reconectava: não regrava a sala e libera o lugar (o anfitrião ignora se há partida).
+            c.send({ t: 'bye' });
+            setTimeout(() => c.close(), 200);
+            reject(new Error('Você saiu da sala.'));
+            return;
+          }
           session.me = msg.playerId;
           remember();
           resolve(c);

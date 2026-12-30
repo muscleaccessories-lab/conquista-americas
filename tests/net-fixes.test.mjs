@@ -426,3 +426,47 @@ test('extra: sala PeerJS tenta reabrir com espera crescente quando reconnect() f
     delete globalThis.Peer;
   }
 });
+
+test('2ª revisão: quem saiu na tela final não entra na nova partida', async () => {
+  const net = memoryNetwork();
+  const host = await createHost({ name: 'Ana', transport: net, botDelay: 0, resume: false, limits: { msgsPerSec: Infinity } });
+  const g1 = await joinRoom(host.code, { name: 'Beto', transport: net });
+  host.start();
+  await until(() => g1.state && g1.state.turn.phase === 'setup');
+  const play = (s) => s.on('state', (st) => {
+    if (st.turn.phase !== 'over' && st.players[st.turn.idx].id === s.me) {
+      const a = botAction(st, s.me);
+      if (a) setImmediate(() => s.send(a));
+    }
+  });
+  play(host); play(g1);
+  const over = waitFor(g1, 'state', (st) => st.turn.phase === 'over', 60000);
+  host.send(botAction(host.state, host.me));
+  await over;
+  await tick(30);
+  g1.leave();
+  await tick(300);
+  host.start();
+  const p2 = host.state.players.find((p) => p.id === 'p2');
+  assert.ok(p2.isBot, 'o computador assume quando sobraria só 1 jogador');
+  host.leave();
+});
+
+test('2ª revisão: sair durante a reconexão não regrava a sala nem deixa fantasma', async () => {
+  fakeStorage();
+  try {
+    const net = memoryNetwork();
+    const slow = { ...net, connect: async (id) => { await tick(150); return net.connect(id); } };
+    const host = await createHost({ name: 'Ana', transport: net, botDelay: 0, resume: false });
+    const g = await joinRoom(host.code, { name: 'Beto', transport: slow });
+    net.drop(`${PEER_PREFIX}${host.code}`);
+    await until(() => g.status === 'reconectando');
+    net.restore(`${PEER_PREFIX}${host.code}`);
+    await tick(1050);
+    g.leave();
+    await tick(600);
+    assert.equal(lastRoom(), null);
+    assert.equal(host.lobby.players.length, 1);
+    host.leave();
+  } finally { delete globalThis.localStorage; }
+});

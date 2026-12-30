@@ -188,9 +188,11 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
         : await net.joinRoom(r.code, { name: r.name || name });
       enterOnline(s, r.name || name);
     } catch (e) {
-      store.set(K_LAST, null);
-      if (r.isHost) safe(() => net.clearSavedHostGame && net.clearSavedHostGame());
-      else safe(() => net.clearLastRoom && net.clearLastRoom());
+      // Só esquece a sala se o anfitrião recusou de vez. Falha de rede mantém o lugar e a partida salvos.
+      if (!r.isHost && e && e.fatal && e.message !== 'A sala está cheia.') {
+        store.set(K_LAST, null);
+        safe(() => net.clearLastRoom && net.clearLastRoom());
+      }
       showHome();
       ui.toast(errMsg(e, 'Essa sala não está mais disponível.'), 'error');
     }
@@ -242,6 +244,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       ui.toast(text, 'error');
     });
     s.on('status', (x) => {
+      if (session === s) placeQ = []; // o que saiu numa conexão que caiu não conta mais
       if (session !== s) return;
       status = x;
       if (game) game.setStatus(kind === 'online' ? x : null);
@@ -458,13 +461,16 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     const key = `${st.turn.idx}:${st.turn.round}:${st.turn.phase}`;
     if (key !== placeKey || typeof st.seq !== 'number' || typeof placeSeq !== 'number') placeQ = [];
     else if (st.seq > placeSeq) placeQ.splice(0, st.seq - placeSeq);
+    else placeQ = []; // mesmo estado reenviado (reconexão): nada ficou pendente
     placeKey = key;
     placeSeq = typeof st.seq === 'number' ? st.seq : null;
   }
 
   // Exércitos ainda disponíveis contando o que já foi enviado e não voltou no estado.
   function placeLeft(st) {
-    return (st.turn.toPlace ?? 0) - placeQ.reduce((a, b) => a + b, 0);
+    const now = Date.now();
+    placeQ = placeQ.filter((x) => now - x.at < 3000); // envio perdido não trava os toques
+    return (st.turn.toPlace ?? 0) - placeQ.reduce((a, x) => a + x.n, 0);
   }
 
   async function handleState(st, events, g = gen) {
@@ -768,7 +774,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
       if (ph === 'reinforce' && handOf(st, me).length >= 5) { openCards(); return; }
       if (placeLeft(st) < 1) return; // toques rápidos: não envia além do que resta
       sel.last = terr;
-      placeQ.push(1);
+      placeQ.push({ n: 1, at: Date.now() });
       send({ type: 'place', terr, n: 1 });
       renderGame(st);
       return;
@@ -813,7 +819,7 @@ export function boot({ engine, net, createMap, geo, root = document.getElementBy
     const left = placeLeft(st);
     const n = which === 'all' ? left : Math.min(5, left);
     if (n > 0) {
-      placeQ.push(n);
+      placeQ.push({ n, at: Date.now() });
       send({ type: 'place', terr: sel.last, n });
     }
   }
