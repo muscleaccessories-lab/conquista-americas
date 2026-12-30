@@ -822,31 +822,32 @@ export function createGameScreen(root, cb) {
   root.replaceChildren(h('main', { class: 'screen screen-game' }, mapEl, banner, recapEl, topbar, panel, overlay));
 
   // Publica no contêiner do mapa quanto da tela o HUD cobre (para o map.js enquadrar o mapa):
-  // --hud-top / --hud-bottom em px e o atributo data-hud-insets="top,right,bottom,left".
+  // --hud-top / --hud-bottom em px e o atributo data-hud-insets="top,right,bottom,left"
+  // (mais a borda direita e a de cima do painel, quando ele é um cartão no canto).
   // Dentro de um turno a altura reservada ao painel só cresce, para o mapa não ficar pulando.
   // Quando os outros jogam, o espaço da mesa de dados já fica reservado.
-  const [, , vbW, vbH] = String(cb.viewBox || '').trim().split(/[\s,]+/).map(Number);
-  const aspect = vbW / vbH || 0;
   let panelReserve = 0;
+  const PANEL_ROOM = 360; // altura do cartão com a mesa de dados aberta
+  let cornerTop = Infinity;
+  let cornerFor = '';
   const boardRoom = () => (panel.classList.contains('is-watching') && board.el.hidden ? 180 : 0);
   const publishInsets = () => {
     const vw = window.innerWidth;
     const top = Math.round(topbar.getBoundingClientRect().bottom);
     const pr = panel.getBoundingClientRect();
     const vh = window.innerHeight;
-    // painel largo ou tela em retrato: o painel tira espaço de baixo; em paisagem com cartão flutuante, da esquerda
+    // painel largo ou tela em retrato: o painel tira espaço de baixo; em paisagem ele é um cartão no canto
     const fromBottom = pr.width > vw * 0.7 || vh >= vw;
     if (fromBottom) panelReserve = Math.min(Math.max(panelReserve, Math.round(vh - pr.top) + boardRoom()), Math.round(vh * 0.55));
     const bottom = fromBottom ? panelReserve : 0;
-    const left = fromBottom ? 0 : Math.round(pr.right);
-    // tela larga (PC): o mapa fica no centro da tela se couber ali na altura toda (mapas em pé);
-    // senão (Mundo, deitado) usa todo o espaço ao lado do painel. Vale a proporção do desenho
-    // original: o viewBox do SVG já foi alterado por estas margens.
-    const right = left && aspect && vw - 2 * left >= (vh - top) * aspect ? left : 0;
+    // cartão flutuante: o mapa fica no meio da tela e só desvia do canto que o painel ocupa. A
+    // altura já conta com a mesa de dados, para o mapa não mudar de tamanho quando ela aparece.
+    if (cornerFor !== `${vw}x${vh}`) { cornerTop = Infinity; cornerFor = `${vw}x${vh}`; }
+    cornerTop = Math.min(cornerTop, Math.round(pr.top), Math.round(pr.bottom - Math.min(PANEL_ROOM, vh - 80)));
+    const corner = fromBottom ? '' : `,${Math.round(pr.right) + 6},${Math.max(1, cornerTop - 6)}`;
     mapEl.style.setProperty('--hud-top', `${top}px`);
     mapEl.style.setProperty('--hud-bottom', `${bottom}px`);
-    mapEl.style.setProperty('--hud-left', `${left}px`);
-    mapEl.dataset.hudInsets = `${top},${right},${bottom},${left}`;
+    mapEl.dataset.hudInsets = `${top},0,${bottom},0${corner}`;
   };
   let ro = null;
   if (typeof ResizeObserver === 'function') {
@@ -1057,7 +1058,7 @@ export function createGameScreen(root, cb) {
     mapEl,
     board,
     // Turno novo: o painel volta a reservar só a altura que usa.
-    newTurn() { panelReserve = 0; requestAnimationFrame(publishInsets); },
+    newTurn() { panelReserve = 0; cornerTop = Infinity; requestAnimationFrame(publishInsets); },
     // Abre a mesa antes de a rolagem começar e resolve quando o mapa já se ajustou à altura do painel
     // (a seta e as tropas são desenhadas nas posições finais).
     openBoard(roll, title) {

@@ -760,15 +760,15 @@ async function pcCenter(browser, base, dev) {
     // o painel muda de altura e as margens são recalculadas: a posição não pode mudar
     await page.evaluate(() => window.dispatchEvent(new Event('resize')));
     await page.waitForTimeout(400);
-    const m = await page.evaluate(async (map) => {
-      const { getMap } = await import('../js/maps/index.js');
-      const [x, y, w, h] = (await getMap(map).loadGeo()).VIEWBOX.split(/\s+/).map(Number);
-      const t = document.querySelector('.cm-view').getScreenCTM();
-      return { left: x * t.a + t.e, right: (x + w) * t.a + t.e, height: h * t.d, vw: innerWidth, panel: document.getElementById('panel').getBoundingClientRect().right };
-    }, id);
+    const m = await page.evaluate(() => {
+      const terr = [...document.querySelectorAll('.cm-terr')].map((e) => e.getBoundingClientRect());
+      const p = document.getElementById('panel').getBoundingClientRect();
+      const under = [...document.querySelectorAll('.cm-badge-ring')].filter((e) => { const r = e.getBoundingClientRect(); return r.left < p.right && r.bottom > p.top; }).length;
+      return { left: Math.min(...terr.map((r) => r.left)), right: Math.max(...terr.map((r) => r.right)), vw: innerWidth, under };
+    });
     const mid = (m.left + m.right) / 2;
-    if (id === 'americas' || id === 'corpo') check(Math.abs(mid - m.vw / 2) < 2, `${id}: centro em ${mid.toFixed(0)} de ${m.vw}`);
-    else check(m.left >= m.panel - 1 && m.right - m.left > (id === 'mundo' ? 900 : 650), `${id}: grande ao lado do painel (${(m.right - m.left).toFixed(0)} px)`);
+    check(Math.abs(mid - m.vw / 2) < 3 && !m.under, `${id}: centro em ${mid.toFixed(0)} de ${m.vw}, ${m.under} selos atrás do painel`);
+    check(m.right - m.left > { americas: 340, corpo: 320, brasil: 640, mundo: 780 }[id], `${id}: tamanho ${(m.right - m.left).toFixed(0)} px`);
     await page.screenshot({ path: path.join(SHOTS, `pc-71-centro-${id}.png`) });
     await ctx.close();
   }

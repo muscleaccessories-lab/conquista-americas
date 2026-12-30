@@ -115,8 +115,9 @@ const overlap = (a, b, pad) => {
 
 // Escolhe onde fica a plaquinha de cada região: perto dela, de preferência no mar e sem cobrir
 // selo nem outra plaquinha. Tudo em px de tela com o mapa inteiro à vista.
+// corner = canto de baixo à esquerda tapado pelo painel: {x: borda direita, y: borda de cima}
 // boxes[região] = tamanhos possíveis, do preferido ao mais compacto: [{w,h}, …]
-export function placeLabels({ regions, points, coast, badges, badgeR, area, toPx, boxes }) {
+export function placeLabels({ regions, points, coast, badges, badgeR, area, corner = null, toPx, boxes }) {
   const STEP = 8; // malha de terra e mar
   const REACH = 110; // até onde a plaquinha pode se afastar dos selos da região
   const cols = Math.max(1, Math.floor(area.w / STEP));
@@ -180,6 +181,7 @@ export function placeLabels({ regions, points, coast, badges, badgeR, area, toPx
     let best = null;
     const test = (box, v, x, y) => {
       const b = { x0: x - box.w / 2, x1: x + box.w / 2, y0: y - box.h / 2, y1: y + box.h / 2 };
+      if (corner && b.x0 < corner.x && b.y1 > corner.y) return; // atrás do painel
       // do mais barato de calcular ao mais caro, desistindo assim que perde do melhor até aqui
       let cost = v * 14;
       let home2 = Infinity;

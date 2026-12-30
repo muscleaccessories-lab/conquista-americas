@@ -159,7 +159,7 @@ export function createMap(container, { geo, data, name = '' }) {
   // só é procurado de novo quando a tela para de mudar.
   let labelKey = '';
   let labelTimer = null;
-  const areaKey = () => [vis.x, vis.y, vis.w, vis.h].map((v) => Math.round(v)).join();
+  const areaKey = () => [vis.x, vis.y, vis.w, vis.h, corner ? corner.x : 0, corner ? corner.y : 0].map((v) => Math.round(v)).join();
   function queueLabels() {
     clearTimeout(labelTimer);
     if (!labelKey) layoutLabels();
@@ -175,6 +175,7 @@ export function createMap(container, { geo, data, name = '' }) {
       badges: Object.values(T).map((t) => ({ x: (t.x - vis.x) / upp, y: (t.y - vis.y) / upp, region: t.t.region })),
       badgeR: BADGE_R * badgeFactor(1) + 2,
       area: { x: 0, y: 0, w: vis.w / upp, h: vis.h / upp },
+      corner: corner && { x: (corner.x - vis.x) / upp, y: (corner.y - vis.y) / upp },
       toPx: (x, y) => [(x - vis.x) / upp, (y - vis.y) / upp],
       boxes: Object.fromEntries(regionList.map((r) => [r.id, L[r.id].options])),
     });
@@ -203,26 +204,60 @@ export function createMap(container, { geo, data, name = '' }) {
   let ty = 0;
   let upp = 1; // unidades do viewBox por px de tela (com k = 1)
   let vis = { x: vbX, y: vbY, w: vbW, h: vbH }; // área visível em unidades do viewBox
+  let corner = null; // canto de baixo à esquerda tapado pelo painel flutuante: { x: borda direita, y: borda de cima }
   let anim = null;
   let goal = null; // vista de destino da animação em curso: [k, tx, ty]
   let beforeFit = null; // vista de antes do zoom automático (fit); some se a pessoa ampliar por conta própria
 
-  // Espaço coberto pelo HUD (topo, direita, baixo, esquerda), publicado pela UI em data-hud-insets.
+  // Centro da terra desenhada: é ela, e não a moldura do desenho, que fica no meio da tela.
+  const coastX = shapes.coast.flatMap((s) => [s[0], s[2]]);
+  const landX = coastX.length ? (coastX.reduce((a, b) => Math.min(a, b)) + coastX.reduce((a, b) => Math.max(a, b))) / 2 : vbX + vbW / 2;
+  const midY = vbY + vbH / 2;
+
+  // Espaço coberto pelo HUD, publicado pela UI em data-hud-insets: topo, direita, baixo, esquerda e,
+  // com o painel flutuante no canto de baixo à esquerda, a borda direita e a borda de cima dele.
   function hudInsets() {
     const v = String(container.dataset.hudInsets || '').split(',').map((n) => Math.max(0, Number(n) || 0));
-    return [v[0] || 0, v[1] || 0, v[2] || 0, v[3] || 0];
+    return [0, 1, 2, 3, 4, 5].map((i) => v[i] || 0);
+  }
+
+  // Com o painel no canto: o maior mapa no meio da tela sem selo atrás do painel, encostado no topo
+  // se precisar. Só sai do meio, e o mínimo possível, quando ali ele ficaria pequeno demais.
+  // Devolve [unidades por px, x do centro da terra, y do centro do desenho], em px da tela.
+  function placeAroundCorner(cw, ch, t, px, py) {
+    const ah = Math.max(1, ch - t);
+    const whole = Math.max(vbW / cw, vbH / ah);
+    const beside = Math.max(vbW / Math.max(1, cw - px), vbH / ah);
+    const stops = Object.values(T);
+    const free = (u, x, y) => {
+      const r = BADGE_R * badgeFactor(1, u) + 4;
+      return stops.every((s) => x + (s.x - landX) / u - r >= px || y + (s.y - midY) / u + r <= py);
+    };
+    for (let dx = 0; dx <= px; dx += 6) {
+      for (let u = whole; u <= beside / 0.8 + 1e-9; u *= 1.02) {
+        // o desenho inteiro continua dentro da tela
+        const x = clamp(cw / 2 + dx, (landX - vbX) / u, cw - (vbX + vbW - landX) / u);
+        const y0 = t + vbH / u / 2;
+        for (const y of [t + ah / 2, y0]) if (free(u, x, y)) return [u, x, y];
+      }
+    }
+    return [beside, px + (cw - px) / 2, t + ah / 2];
   }
 
   function measure() {
     const cw = svg.clientWidth || container.clientWidth || 1;
     const ch = svg.clientHeight || container.clientHeight || 1;
-    let [t, r, b, l] = hudInsets();
+    let [t, r, b, l, px, py] = hudInsets();
     // nunca deixa o HUD engolir mais de 60% da tela
     if (t + b > ch * 0.6) { const f = (ch * 0.6) / (t + b); t *= f; b *= f; }
     if (l + r > cw * 0.6) { const f = (cw * 0.6) / (l + r); l *= f; r *= f; }
     const aw = Math.max(1, cw - l - r);
     const ah = Math.max(1, ch - t - b);
     upp = Math.max(vbW / aw, vbH / ah);
+    // centro da terra (x) e do desenho (y) na tela, com zoom 1
+    let x = clamp(l + aw / 2, l + (landX - vbX) / upp, l + aw - (vbX + vbW - landX) / upp);
+    let y = t + ah / 2;
+    if (px && py) [upp, x, y] = placeAroundCorner(cw, ch, t, px, py);
     // Zoom máximo que separa até os dois selos mais próximos.
     maxK = clamp((BADGE_R * 2.4 * upp) / minGap, BASE_MAX_K, 9);
     // traço das regiões acompanha o tamanho do mapa na tela (mais fino no iPhone)
@@ -230,25 +265,33 @@ export function createMap(container, { geo, data, name = '' }) {
     svg.style.setProperty('--cm-halo', `${halo.toFixed(1)}px`);
     svg.style.setProperty('--cm-line', `${clamp(halo / 3, 2.3, 2.8).toFixed(1)}px`);
     // área livre (sem HUD) onde o mapa inteiro cabe com zoom 1
-    vis = { x: vbX - (aw * upp - vbW) / 2, y: vbY - (ah * upp - vbH) / 2, w: aw * upp, h: ah * upp };
+    const [ox, oy] = [landX - x * upp, midY - y * upp]; // canto de cima à esquerda da tela
+    vis = { x: ox + l * upp, y: oy + t * upp, w: aw * upp, h: ah * upp };
+    corner = px && py ? { x: ox + px * upp, y: oy + py * upp } : null;
     // o viewBox cobre a tela toda, com a área livre na posição certa
-    svg.setAttribute('viewBox', `${(vis.x - l * upp).toFixed(2)} ${(vis.y - t * upp).toFixed(2)} ${(cw * upp).toFixed(2)} ${(ch * upp).toFixed(2)}`);
+    svg.setAttribute('viewBox', `${ox.toFixed(2)} ${oy.toFixed(2)} ${(cw * upp).toFixed(2)} ${(ch * upp).toFixed(2)}`);
+  }
+
+  // Área sem HUD onde os territórios de uma jogada são enquadrados: ao lado do painel.
+  const clear = () => (corner ? { x: corner.x, y: vis.y, w: vis.x + vis.w - corner.x, h: vis.h } : vis);
+
+  // Limites do arraste num eixo. O desenho que cabe na área fica onde estava com zoom 1.
+  function range(rest, start, size, from, room) {
+    const [a, b] = [from - start, from + room - size - start];
+    return size <= room ? [clamp(rest, a, b), clamp(rest, a, b)] : [b, a];
   }
 
   function clampPan() {
-    // conteúdo transformado: [vbX*k+tx, (vbX+vbW)*k+tx]
-    const cw = vbW * k;
-    const ch = vbH * k;
-    const cx0 = vbX * k;
-    const cy0 = vbY * k;
-    if (cw <= vis.w) tx = vis.x + (vis.w - cw) / 2 - cx0;
-    else tx = clamp(tx, vis.x + vis.w - cw - cx0, vis.x - cx0);
-    if (ch <= vis.h) ty = vis.y + (vis.h - ch) / 2 - cy0;
-    else ty = clamp(ty, vis.y + vis.h - ch - cy0, vis.y - cy0);
+    let [x0, x1] = range(landX * (1 - k), vbX * k, vbW * k, vis.x, vis.w);
+    // ampliado, dá para puxar o mapa até tudo sair de trás do painel
+    if (corner) x1 += Math.max(0, corner.x - vbX * k - x1) * clamp((k - 1) * 2, 0, 1);
+    const [y0, y1] = range(midY * (1 - k), vbY * k, vbH * k, vis.y, vis.h);
+    tx = clamp(tx, x0, x1);
+    ty = clamp(ty, y0, y1);
   }
 
   // Selos encolhem um pouco quando o mapa inteiro aparece apertado e voltam ao normal com zoom.
-  const badgeFactor = (zoom) => clamp((tightGap * zoom) / upp / (BADGE_R * 2.1), MIN_BADGE, 1);
+  const badgeFactor = (zoom, u = upp) => clamp((tightGap * zoom) / u / (BADGE_R * 2.1), MIN_BADGE, 1);
 
   let lastBadgeScale = 0;
   function applyView() {
@@ -327,8 +370,9 @@ export function createMap(container, { geo, data, name = '' }) {
 
   function centerOn(x, y, toK, ms) {
     const kk = clamp(toK, MIN_K, maxK);
-    const cx = vis.x + vis.w / 2;
-    const cy = vis.y + vis.h / 2;
+    const a = clear();
+    const cx = a.x + a.w / 2;
+    const cy = a.y + a.h / 2;
     animateView(kk, cx - x * kk, cy - y * kk, ms);
   }
 
@@ -351,7 +395,8 @@ export function createMap(container, { geo, data, name = '' }) {
     const ys = pts.map((p) => p.y);
     const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     const pad = 60 * upp;
-    const zoom = Math.min(vis.w / (x1 - x0 + pad), vis.h / (y1 - y0 + pad), 3.2);
+    const a = clear();
+    const zoom = Math.min(a.w / (x1 - x0 + pad), a.h / (y1 - y0 + pad), 3.2);
     if (zoom > k * 1.15) {
       const from = goal || [k, tx, ty];
       centerOn((x0 + x1) / 2, (y0 + y1) / 2, zoom);
@@ -377,14 +422,16 @@ export function createMap(container, { geo, data, name = '' }) {
     const hidden = pts.some((p) => {
       const x = p.x * vk + vx;
       const y = p.y * vk + vy;
-      return x < vis.x + m || x > vis.x + vis.w - m || y < vis.y + m || y > vis.y + vis.h - m;
+      return x < vis.x + m || x > vis.x + vis.w - m || y < vis.y + m || y > vis.y + vis.h - m
+        || (corner && x < corner.x + m && y > corner.y - m);
     });
     if (!hidden) return false;
     const xs = pts.map((p) => p.x);
     const ys = pts.map((p) => p.y);
     const w = Math.max(...xs) - Math.min(...xs) + 4 * m;
     const h = Math.max(...ys) - Math.min(...ys) + 4 * m;
-    centerOn((Math.max(...xs) + Math.min(...xs)) / 2, (Math.max(...ys) + Math.min(...ys)) / 2, Math.min(vk, vis.w / w, vis.h / h), ms);
+    const a = clear();
+    centerOn((Math.max(...xs) + Math.min(...xs)) / 2, (Math.max(...ys) + Math.min(...ys)) / 2, Math.min(vk, a.w / w, a.h / h), ms);
     return true;
   }
 

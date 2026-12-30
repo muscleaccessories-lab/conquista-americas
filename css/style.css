@@ -1055,13 +1055,17 @@ div.next-match, .next-match > summary { display: grid; gap: 4px; padding: 14px 1
     left: calc(var(--sal) + 10px);
     right: auto;
     bottom: calc(var(--sab) + 8px);
-    width: min(400px, 48vw);
+    width: min(290px, 48vw); /* o mapa fica no meio da tela, ao lado */
     border-radius: var(--radius-lg);
     max-height: calc(100dvh - var(--sat) - 72px);
     padding-bottom: 14px;
     gap: 10px;
   }
   .big-num, .slider-value { font-size: 32px; }
+  /* coluna estreita: o nome do território quebra em duas linhas em vez de ser cortado */
+  .last-terr { padding-left: 11px; gap: 4px; font-size: 15px; }
+  .last-text > span { white-space: normal; }
+  .last-terr[data-empty] .last-n { display: none; }
   .hud-panel, .panel-part { gap: 7px; }
   .hud-panel { padding: 9px 12px 9px; }
   .board { --die: 28px; padding: 4px 8px; }

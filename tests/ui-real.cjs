@@ -13,6 +13,8 @@ const DEVICES = {
   iphone: devices['iPhone 13'],
   ipad: { viewport: { width: 820, height: 1180 }, hasTouch: true, isMobile: true },
   pc: { viewport: { width: 1366, height: 768 } },
+  'iphone-deitado': devices['iPhone 13 landscape'],
+  'ipad-deitado': devices['iPad (gen 7) landscape'],
 };
 const errors = [];
 let fails = 0;
@@ -68,6 +70,8 @@ async function play(browser, base, mapId, tag, dev) {
     await page.waitForSelector('.panel-place');
     await page.waitForTimeout(1700);
     await shot('01-reforco');
+    const frame = () => page.getAttribute('.cm-map', 'viewBox');
+    const frame0 = await frame();
     // Todo selo fica à vista, fora do painel e da barra, sem precisar arrastar.
     const hidden = await page.evaluate(() => {
       const top = document.querySelector('.hud-top').getBoundingClientRect().bottom;
@@ -180,6 +184,9 @@ async function play(browser, base, mapId, tag, dev) {
       const { lastRoll } = (await state()).turn; // o estado novo só aparece quando a animação acaba
       check(lastRoll && lastRoll.a.length >= 1 && lastRoll.a.length <= 3 && lastRoll.d.length <= 3, 'rolagem feita');
       await shot('06-resultado');
+      const wide = await page.evaluate(() => innerWidth > innerHeight);
+      const [w0, w1] = [frame0, await frame()].map((v) => Number(v.split(' ')[2]));
+      if (wide) check(Math.abs(w1 / w0 - 1) < 0.03, `mapa do mesmo tamanho depois dos dados (${(w0 / w1 * 100).toFixed(0)}%)`);
     } else console.log('  (o ataque não coube nesta partida: a origem foi perdida)');
     const arrows = await page.evaluate(() => window.__arrows);
     check(arrows.every((d) => d < 4), `setas saem do selo certo (${arrows.length} vistas)`);
