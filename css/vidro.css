@@ -3,7 +3,7 @@
    A biblioteca liquidGL foi testada e não serviu aqui: trabalha sobre uma foto do fundo. */
 
 .vidro {
-  --vidro-fundo: linear-gradient(160deg, rgba(255, 255, 255, 0.70), rgba(255, 255, 255, 0.54) 55%, rgba(255, 255, 255, 0.64));
+  --vidro-fundo: linear-gradient(160deg, rgba(255, 255, 255, 0.80), rgba(255, 255, 255, 0.70) 55%, rgba(255, 255, 255, 0.76));
   --vidro-borda: inset 0 1px 0 rgba(255, 255, 255, 0.95), inset 0 0 0 1px rgba(255, 255, 255, 0.55), inset 0 -8px 16px -12px rgba(255, 255, 255, 0.9);
   --vidro-sombra: 0 0 0 0.5px rgba(21, 24, 29, 0.14), 0 2px 5px rgba(21, 24, 29, 0.06), 0 14px 34px rgba(21, 24, 29, 0.16);
 }
@@ -80,7 +80,23 @@
 @media (max-width: 480px) { .vidro .hud-panel .last-terr { padding-left: 10px; gap: 4px; } }
 .vidro .hud-panel .btn:disabled { opacity: 0.55; }
 
-.vidro .hud-top .hud-offline-text { color: #861f12; }
+.vidro .hud-panel .btn-primary:active:not(:disabled),
+.vidro .sheet .btn-primary:active:not(:disabled) { background: var(--accent-press); }
+.vidro .hud-panel .btn-secondary:active:not(:disabled),
+.vidro .sheet .btn-secondary:active:not(:disabled) { background: rgba(255, 255, 255, 0.95); }
+
+/* Textos coloridos mais escuros: por baixo pode passar qualquer cor de jogador. */
+.vidro .hud-top .hud-offline-text { color: #7d1b0f; }
+.vidro .hud-top .conn-text { color: #5e3c00; }
+.vidro .odds.is-good strong { color: #125a39; }
+.vidro .odds.is-bad strong { color: #8a2010; }
+.vidro .hud-panel .btn-ghost, .vidro .recap .btn-ghost, .vidro .hud-panel .big-num { color: #07494f; }
+
+/* iPhone deitado: pouco espaço, painel mais justo e sem encostar na barra. */
+@media (max-height: 500px) and (orientation: landscape) {
+  .vidro .hud-top { top: calc(var(--sat) + 6px); }
+  .vidro .hud-panel { padding: 9px 12px; bottom: calc(var(--sab) + 8px); max-height: calc(100dvh - var(--sat) - var(--sab) - 76px); }
+}
 
 /* Quem pede menos transparência, ou navegador sem o efeito, recebe painéis lisos. */
 @media (prefers-reduced-transparency: reduce) {
