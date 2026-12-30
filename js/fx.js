@@ -252,7 +252,7 @@ export function createFx({ map, host, sound, speed = () => 1 }) {
       else if (e.type === 'turn' && e.who === me) sound.play('turn');
       else if (e.type === 'win') {
         sound.play('win');
-        if (!still) confetti(host, [colorOf(e.who), '#f3e3c3', '#ffffff', '#15181d']);
+        if (!still) confetti(host, [colorOf(e.who), '#f3e3c3', '#ffffff', '#8a94a0']);
       }
     }
   }

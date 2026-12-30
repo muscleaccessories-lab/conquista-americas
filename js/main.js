@@ -1439,7 +1439,7 @@ export function boot({ engine, net, createMap, root = document.getElementById('a
       onHome: leave,
     });
     overView.updateNext(session?.lobby);
-    if (!reducedMotion()) confetti(root.querySelector('.screen-over'), [colorHex(winner.color, wi), '#0c6b73', '#e0a21b', '#15181d']);
+    if (!reducedMotion()) confetti(root.querySelector('.screen-over'), [colorHex(winner.color, wi), '#0c6b73', '#e0a21b', '#8a94a0']);
   }
 
   start();

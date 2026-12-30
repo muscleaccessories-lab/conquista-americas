@@ -20,6 +20,7 @@
       try { t = localStorage.getItem('conquista.tema'); } catch (e) { /* modo privado */ }
       if (t !== 'light' && t !== 'dark') t = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
       root.setAttribute('data-theme', t);
+      if (t === 'dark') document.querySelector('meta[name="theme-color"]').content = '#101418';
       try { if (q !== null) sessionStorage.setItem('vidro', q); else q = sessionStorage.getItem('vidro'); } catch (e) { /* sem armazenamento: vale só nesta página */ }
       if (q !== '1') return;
       root.classList.add('vidro');

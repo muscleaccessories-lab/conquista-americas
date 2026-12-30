@@ -30,6 +30,13 @@
 [data-theme='dark'] .btn-danger { background: #c4412d; color: #fff; }
 [data-theme='dark'] .btn-danger:active:not(:disabled) { background: #a93624; }
 [data-theme='dark'] .seg[aria-checked='true'] { background: #43505d; box-shadow: var(--shadow-1), 0 0 0 1px rgba(255, 255, 255, 0.08); }
+[data-theme='dark'] .chip-btn.is-ready .chip-count,
+[data-theme='dark'] .chip-btn.is-warn .chip-count { background: rgba(255, 255, 255, 0.14); }
+[data-theme='dark'] .badge { color: var(--accent-ink); }
+/* Sem color-mix (iOS 15), style.css cairia na cor clara de reserva. */
+[data-theme='dark'] .hud-top { background: rgba(26, 32, 39, 0.9); }
+[data-theme='dark'] .lobby-foot { background: rgba(16, 20, 24, 0.88); }
+[data-theme='dark'] .standing-bar i { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.32); }
 [data-theme='dark'] .input-code::placeholder { color: #5b6673; }
 [data-theme='dark'] .dot { box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.4); }
 [data-theme='dark'] .screen-game { background: #151d25; }
@@ -62,6 +69,7 @@
   --cm-link: #8395a7;
   --cm-border: #e3e9ee;
 }
+[data-theme='dark'] .cm-region-hi { stroke: #f4f7f9; }
 [data-theme='dark'] .cm-region-link { stroke: #8395a7; }
 [data-theme='dark'] .cm-region-pill[fill='#ffffff'] { fill: #e9edf1; }
 [data-theme='dark'] .cm-badge-ring { fill: #f1f4f6; }
