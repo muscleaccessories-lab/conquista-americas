@@ -1,0 +1,11 @@
+{
+  "name": "jogo-americas-tools",
+  "private": true,
+  "type": "module",
+  "description": "Ferramentas de geração do mapa (Gráficos). Dependências só para build, não vão para o jogo.",
+  "dependencies": {
+    "topojson-client": "3.1.0",
+    "topojson-server": "3.0.1",
+    "topojson-simplify": "3.0.3"
+  }
+}

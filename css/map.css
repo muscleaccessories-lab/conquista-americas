@@ -1,0 +1,147 @@
+/* Conquista das Américas — mapa (Front-end 1). Carregado automaticamente por js/map.js. */
+
+.cm-map {
+  --cm-sea: #eaf0f5;
+  --cm-grid: #cfdbe6;
+  --cm-link: #7f93a6;
+  --cm-border: #ffffff;
+  --cm-ink: #1c2026;
+  --cm-select: #15181c;
+  --cm-target: #15181c;
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--cm-sea);
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  cursor: grab;
+  overflow: hidden;
+}
+.cm-map:active { cursor: grabbing; }
+
+.cm-sea { fill: var(--cm-sea); }
+.cm-graticule {
+  fill: none;
+  stroke: var(--cm-grid);
+  stroke-width: 0.6;
+  opacity: 0.55;
+  pointer-events: none;
+}
+.cm-links { pointer-events: none; }
+.cm-link {
+  fill: none;
+  stroke: var(--cm-link);
+  stroke-width: 1.4;
+  stroke-dasharray: 1.5 4.5;
+  stroke-linecap: round;
+  opacity: 0.85;
+}
+
+.cm-terr {
+  stroke: var(--cm-border);
+  stroke-width: 1.1;
+  stroke-linejoin: round;
+  transition: fill 220ms ease;
+}
+
+.cm-dim-layer, .cm-outline-layer, .cm-badges, .cm-fx { pointer-events: none; }
+
+.cm-dim { fill: #141a22; fill-opacity: 0; transition: fill-opacity 160ms ease; }
+.cm-dim.is-dim { fill-opacity: 0.2; }
+
+.cm-outline { fill: none; stroke: none; stroke-linejoin: round; }
+.cm-outline.is-selected {
+  stroke: var(--cm-select);
+  stroke-width: 3;
+}
+.cm-outline.is-target {
+  stroke: var(--cm-target);
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+  animation: cm-march 1.1s linear infinite;
+}
+@keyframes cm-march { to { stroke-dashoffset: -20; } }
+
+/* Selo de exércitos */
+.cm-badge-ring {
+  fill: #ffffff;
+  stroke-width: 2.6;
+}
+.cm-badge-mine {
+  fill: none;
+  stroke-width: 1.4;
+  opacity: 0;
+}
+.cm-badge.is-mine .cm-badge-mine { opacity: 0.75; }
+.cm-badge-num {
+  fill: var(--cm-ink);
+  font: 650 14px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.2px;
+}
+.cm-badge.is-wide .cm-badge-num { font-size: 12px; }
+.cm-badge.is-empty { display: none; }
+.cm-badge-name {
+  fill: var(--cm-ink);
+  font: 600 11px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif;
+  stroke: rgba(255, 255, 255, 0.92);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  paint-order: stroke;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.cm-map.is-zoomed .cm-badge-name { opacity: 1; }
+.cm-badge.is-dim .cm-badge-core { opacity: 0.72; }
+.cm-badge.is-selected .cm-badge-ring { stroke-width: 3.4; }
+.cm-badge.is-selected .cm-badge-num { font-weight: 750; }
+.cm-badge-core { transition: opacity 160ms ease; transform-box: fill-box; transform-origin: center; }
+
+/* Efeitos */
+.cm-outline.fx-pulse {
+  stroke: #ffffff;
+  stroke-width: 3;
+  animation: cm-pulse 520ms ease-out;
+}
+@keyframes cm-pulse {
+  0% { stroke-opacity: 0; stroke-width: 1; }
+  30% { stroke-opacity: 1; stroke-width: 5; }
+  100% { stroke-opacity: 0; stroke-width: 2; }
+}
+.cm-outline.is-selected.fx-pulse { stroke: var(--cm-select); }
+
+.cm-badge.fx-pop .cm-badge-core { animation: cm-pop 380ms cubic-bezier(.3, 1.6, .5, 1); }
+@keyframes cm-pop {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.22); }
+  100% { transform: scale(1); }
+}
+
+.cm-dim.fx-flash { animation: cm-flash 480ms ease-out; }
+@keyframes cm-flash {
+  0% { fill: #ffffff; fill-opacity: 0.85; }
+  100% { fill: #ffffff; fill-opacity: 0; }
+}
+
+.cm-float text {
+  fill: #c2321f;
+  font: 750 15px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif;
+  stroke: #ffffff;
+  stroke-width: 3px;
+  paint-order: stroke;
+  animation: cm-float 540ms ease-out forwards;
+}
+@keyframes cm-float {
+  0% { opacity: 0; transform: translateY(4px); }
+  20% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(-18px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cm-terr, .cm-dim, .cm-badge-core, .cm-badge-name { transition: none; }
+  .cm-outline.is-target { animation: none; }
+  .cm-outline.fx-pulse, .cm-badge.fx-pop .cm-badge-core, .cm-dim.fx-flash, .cm-float text { animation: none; }
+}

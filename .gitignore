@@ -1,0 +1,4 @@
+node_modules/
+tools/cache/
+tools/node_modules/
+tests/ui-shots/

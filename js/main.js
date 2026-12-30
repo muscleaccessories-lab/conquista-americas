@@ -1,0 +1,887 @@
+// Conquista das Américas — cola entre telas (ui.js), mapa (map.js), regras (engine.js) e rede (net.js).
+// Front-end 2. Sem regras do jogo aqui: o engine valida tudo; a UI só sugere.
+//
+// Uso normal: index.html carrega este arquivo e ele importa os módulos reais.
+// Pré-visualização/testes: defina window.__CONQUISTA_PREVIEW__ = true antes de importar
+// e chame boot({ engine, net, createMap, geo, root }) com módulos falsos.
+
+import * as ui from './ui.js';
+import * as DATA from './map-data.js';
+
+const { TERRITORY_BY_ID, REGION_BY_ID, PLAYER_COLORS, TERRITORIES } = DATA;
+
+const K_NAME = 'conquista.nome';
+const K_LAST = 'conquista.ultimaSala';
+const RESUME_MAX_AGE = 12 * 60 * 60 * 1000;
+
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* modo privado */ } },
+};
+
+const PHASE_LABEL = {
+  setup: 'Distribuição inicial',
+  reinforce: 'Reforço',
+  attack: 'Ataque',
+  occupy: 'Ocupação',
+  move: 'Movimento',
+  over: 'Fim de jogo',
+};
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const withTimeout = (p, ms) => Promise.race([Promise.resolve(p).catch(() => {}), delay(ms)]);
+const errMsg = (e, fallback) => (e && e.message) || (typeof e === 'string' ? e : fallback);
+
+export function colorHex(c, idx = 0) {
+  if (typeof c === 'string' && c.startsWith('#')) return c;
+  const found = PLAYER_COLORS.find((p) => p.id === c);
+  return (found || PLAYER_COLORS[idx % PLAYER_COLORS.length] || { hex: '#888' }).hex;
+}
+
+export function parseRoomHash(hash) {
+  const m = /^#sala-([A-Za-z0-9]{5})$/.exec(hash || '');
+  return m ? m[1].toUpperCase() : null;
+}
+
+export function boot({ engine, net, createMap, geo, root = document.getElementById('app') }) {
+  let name = store.get(K_NAME) || '';
+  let session = null;
+  let kind = null; // 'online' | 'local'
+  let localCfg = null;
+  let screen = null; // 'home' | 'join' | 'local' | 'lobby' | 'game' | 'over' | 'message'
+  let lobbyView = null;
+  let game = null;
+  let map = null;
+  let status = null;
+
+  // estado da interação no jogo
+  let shown = null; // último estado exibido
+  let sel = { from: null, to: null, last: null };
+  let dice = 3;
+  let lastRoll = null;
+  let tradeBonus = 0;
+  let confirmedFor = null; // modo local: quem confirmou a passagem do aparelho
+  let turnKey = null;
+  let phaseKey = null;
+  let autoCardsKey = null;
+  let chain = Promise.resolve();
+
+  /* ---------------- navegação ---------------- */
+
+  function start() {
+    const code = parseRoomHash(location.hash);
+    if (code) showJoin(code);
+    else showHome();
+  }
+
+  window.addEventListener('hashchange', () => {
+    const code = parseRoomHash(location.hash);
+    if (code && (screen === 'home' || screen === 'join')) showJoin(code);
+  });
+
+  // Sala para retomar: partida salva do anfitrião (net.savedHostGame) ou última sala
+  // como convidado (net.lastRoom); sem essas funções, usa o registro próprio.
+  function readResume() {
+    const host = safe(() => net.savedHostGame && net.savedHostGame(), null);
+    if (host && host.code) return { code: host.code, isHost: true, name };
+    let own = null;
+    try {
+      own = JSON.parse(store.get(K_LAST) || 'null');
+      if (!own || !own.code || Date.now() - (own.ts || 0) > RESUME_MAX_AGE) own = null;
+    } catch { own = null; }
+    if (own && own.isHost && net.savedHostGame) own = null; // o net já disse que não há partida salva
+    if (own) return own;
+    const guest = safe(() => net.lastRoom && net.lastRoom(), null);
+    if (guest && guest.code) return { code: guest.code, isHost: false, name: guest.name || name };
+    return null;
+  }
+
+  function saveName(n) { name = n; store.set(K_NAME, n.trim()); }
+
+  function clearHash() {
+    if (location.hash) {
+      try { history.replaceState(null, '', location.pathname + location.search); } catch { /* ignora */ }
+    }
+  }
+
+  function showHome() {
+    screen = 'home';
+    ui.closeSheet();
+    ui.clearToasts();
+    ui.renderHome(root, {
+      name,
+      resume: readResume(),
+      onName: saveName,
+      onCreate: createRoom,
+      onJoin: (n) => { saveName(n); showJoin(''); },
+      onLocal: (n) => { if (n) saveName(n); showLocalSetup(false); },
+      onBots: (n) => { if (n) saveName(n); showLocalSetup(true); },
+      onResume: resumeRoom,
+    });
+  }
+
+  function showJoin(code) {
+    screen = 'join';
+    ui.renderJoin(root, {
+      code,
+      name,
+      onName: saveName,
+      onBack: () => { clearHash(); showHome(); },
+      onSubmit: async ({ code: c, name: n }, { busy, fail }) => {
+        saveName(n);
+        busy(true);
+        try {
+          const s = await net.joinRoom(c, { name: n });
+          clearHash();
+          enterOnline(s, n);
+        } catch (e) {
+          busy(false);
+          fail(errMsg(e, 'Não foi possível entrar. Confira o código e a internet.'));
+        }
+      },
+    });
+  }
+
+  function showLocalSetup(vsBots) {
+    screen = 'local';
+    ui.renderLocalSetup(root, {
+      vsBots,
+      name,
+      colors: PLAYER_COLORS,
+      onBack: showHome,
+      onStart: (cfg) => startLocal(cfg),
+    });
+  }
+
+  function showMessage(opts) {
+    screen = 'message';
+    ui.renderMessage(root, opts);
+  }
+
+  /* ---------------- sessões ---------------- */
+
+  async function createRoom(n, btn) {
+    saveName(n);
+    ui.setBusy(btn, true, 'Criando sala…');
+    try {
+      const s = await net.createHost({ name: n, resume: false });
+      enterOnline(s, n);
+    } catch (e) {
+      ui.setBusy(btn, false, 'Criar sala');
+      ui.toast(errMsg(e, 'Não foi possível criar a sala. Verifique a internet.'), 'error');
+    }
+  }
+
+  async function resumeRoom(r) {
+    showMessage({ title: `Voltando para a sala ${r.code}`, text: 'Conectando…' });
+    try {
+      // createHost({ resume: true }) reabre a sala salva com o mesmo código e partida.
+      const s = r.isHost
+        ? await net.createHost({ name: r.name || name, resume: true })
+        : await net.joinRoom(r.code, { name: r.name || name });
+      enterOnline(s, r.name || name);
+    } catch (e) {
+      store.set(K_LAST, null);
+      if (r.isHost) safe(() => net.clearSavedHostGame && net.clearSavedHostGame());
+      showHome();
+      ui.toast(errMsg(e, 'Essa sala não está mais disponível.'), 'error');
+    }
+  }
+
+  function resetGameState() {
+    shown = null;
+    sel = { from: null, to: null, last: null };
+    dice = 3;
+    lastRoll = null;
+    tradeBonus = 0;
+    confirmedFor = null;
+    turnKey = null;
+    phaseKey = null;
+    autoCardsKey = null;
+    chain = Promise.resolve();
+  }
+
+  function attach(s, k) {
+    session = s;
+    kind = k;
+    status = k === 'online' ? (s.status || 'online') : null;
+    resetGameState();
+    s.on('lobby', () => { if (session === s && screen === 'lobby') updateLobby(); });
+    s.on('state', (st, events) => { if (session === s) onState(st, events || []); });
+    s.on('error', (msg) => { if (session === s) ui.toast(errMsg(msg, 'Ação não permitida.'), 'error'); });
+    s.on('status', (x) => {
+      if (session !== s) return;
+      status = x;
+      if (game) game.setStatus(kind === 'online' ? x : null);
+      if (screen === 'lobby') updateLobby();
+    });
+  }
+
+  function enterOnline(s, n) {
+    attach(s, 'online');
+    store.set(K_LAST, JSON.stringify({ code: s.code, isHost: !!s.isHost, name: n, ts: Date.now() }));
+    if (s.state) onState(s.state, []);
+    else showLobby();
+  }
+
+  function startLocal(cfg) {
+    localCfg = cfg;
+    let s;
+    try {
+      s = net.createLocal(cfg);
+    } catch (e) {
+      ui.toast(errMsg(e, 'Não foi possível começar a partida.'), 'error');
+      return;
+    }
+    attach(s, 'local');
+    if (s.state) onState(s.state, []);
+    else showMessage({ title: 'Preparando a partida', text: 'Sorteando os territórios…' });
+  }
+
+  function leave() {
+    const s = session;
+    session = null;
+    ui.closeSheet();
+    if (s) { try { s.leave(); } catch { /* ignora */ } }
+    if (kind === 'online') store.set(K_LAST, null);
+    kind = null;
+    destroyMap();
+    game = null;
+    showHome();
+  }
+
+  function inviteLink(code) {
+    return `${location.origin}${location.pathname}#sala-${code}`;
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.append(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch { ok = false; }
+      ta.remove();
+      return ok;
+    }
+  }
+
+  /* ---------------- sala de espera ---------------- */
+
+  function showLobby() {
+    screen = 'lobby';
+    const s = session;
+    const link = inviteLink(s.code);
+    lobbyView = ui.renderLobby(root, {
+      code: s.code,
+      link,
+      canShare: typeof navigator.share === 'function',
+      onBack: () => openSheet(ui.confirmSheet({
+        title: 'Sair da sala?',
+        text: s.isHost ? 'A sala será fechada e os convidados voltarão ao início.' : 'Você pode voltar depois com o mesmo código.',
+        confirm: 'Sair',
+        danger: true,
+        onConfirm: leave,
+      })),
+      onCopy: async () => ui.toast((await copyText(link)) ? 'Link copiado' : 'Não deu para copiar. Toque e segure o link abaixo.'),
+      onShare: () => {
+        navigator.share({ title: 'Conquista das Américas', text: `Vem jogar comigo. Código da sala: ${s.code}`, url: link }).catch(() => {});
+      },
+      onAddBot: () => act(() => s.addBot()),
+      onRemove: (id) => act(() => s.removePlayer(id)),
+      onMode: (m) => act(() => s.setMode(m)),
+      onStart: () => act(() => s.start()),
+    });
+    updateLobby();
+  }
+
+  function act(fn) {
+    try {
+      const r = fn();
+      if (r && typeof r.catch === 'function') r.catch((e) => ui.toast(errMsg(e, 'Não foi possível.'), 'error'));
+    } catch (e) {
+      ui.toast(errMsg(e, 'Não foi possível.'), 'error');
+    }
+  }
+
+  function updateLobby() {
+    if (!lobbyView || !session) return;
+    const lobby = session.lobby || { players: [], mode: 'objetivos' };
+    const statusText = status && status !== 'online'
+      ? ({ conectando: 'Conectando…', reconectando: 'Conexão instável, reconectando…', offline: 'Sem conexão com a sala.' }[status] || '')
+      : '';
+    lobbyView.update({
+      lobby: { ...lobby, players: (lobby.players || []).map((p, i) => ({ ...p, color: colorHex(p.color, i) })) },
+      me: session.me,
+      isHost: !!session.isHost,
+      statusText,
+    });
+  }
+
+  /* ---------------- jogo: utilidades ---------------- */
+
+  const curPlayer = (st) => st.players[st.turn.idx];
+  const playerById = (st, id) => st.players.find((p) => p.id === id);
+  const playerColor = (st, id) => {
+    const i = st.players.findIndex((p) => p.id === id);
+    return i < 0 ? '#9aa0a6' : colorHex(st.players[i].color, i);
+  };
+  const terrName = (id) => TERRITORY_BY_ID[id]?.name || id;
+  const isOver = (st) => st.turn.phase === 'over' || st.winner != null;
+  const humans = (st) => st.players.filter((p) => !p.isBot);
+
+  function viewerId(st) {
+    if (kind === 'online') return session?.me ?? null;
+    const hs = humans(st);
+    if (hs.length === 1) return hs[0].id;
+    const cur = curPlayer(st);
+    return cur && !cur.isBot && cur.id === confirmedFor ? cur.id : null;
+  }
+
+  function canAct(st) {
+    if (!st || isOver(st)) return false;
+    const cur = curPlayer(st);
+    const me = viewerId(st);
+    return !!cur && !!me && cur.id === me && !cur.isBot && cur.alive !== false;
+  }
+
+  function handOf(st, id) {
+    return (playerById(st, id)?.cards || []);
+  }
+
+  function terrView(st, id) {
+    return { id, name: terrName(id), armies: st.armies[id] ?? 0, color: playerColor(st, st.owner[id]) };
+  }
+
+  function safe(fn, fallback) {
+    try { return fn(); } catch { return fallback; }
+  }
+
+  function send(action) {
+    if (!session) return;
+    act(() => session.send(action));
+  }
+
+  /* ---------------- jogo: estado e eventos ---------------- */
+
+  function onState(st, events) {
+    if (!st) {
+      if (kind === 'online' && screen !== 'lobby') { destroyMap(); game = null; showLobby(); }
+      return;
+    }
+    chain = chain.then(() => handleState(st, events)).catch((e) => console.error('[main] estado', e));
+  }
+
+  async function handleState(st, events) {
+    if (!session) return;
+    const over = isOver(st);
+    if (screen !== 'game' && !(screen === 'over' && over)) enterGame();
+
+    for (const ev of events) {
+      if (ev.type === 'roll') lastRoll = { a: ev.a, d: ev.d, lossA: ev.lossA, lossD: ev.lossD, from: ev.from, to: ev.to };
+      if (ev.type === 'trade' && ev.who === viewerId(st)) tradeBonus += ev.value || 0;
+    }
+
+    if (map && screen === 'game' && events.length) {
+      await withTimeout(safe(() => map.animate(events), null), 1500);
+    }
+    if (!session) return;
+
+    announce(st, events);
+    shown = st;
+    if (screen === 'game') renderGame(st);
+
+    if (over && screen === 'game') {
+      await delay(events.length ? 900 : 0);
+      if (session && shown === st) showOver(st);
+    }
+  }
+
+  function announce(st, events) {
+    const me = viewerId(st);
+    const nm = (id) => (id === me ? 'Você' : playerById(st, id)?.name || 'Alguém');
+    for (const ev of events) {
+      if (ev.type === 'conquer' && ev.by !== me) ui.toast(`${nm(ev.by)} conquistou ${terrName(ev.terr)}`);
+      else if (ev.type === 'eliminate') ui.toast(ev.who === me ? `${nm(ev.by)} eliminou você` : `${nm(ev.by)} eliminou ${playerById(st, ev.who)?.name || 'um jogador'}`, 'event', 3400);
+      else if (ev.type === 'card' && ev.who === me) ui.toast('Você ganhou uma carta');
+      else if (ev.type === 'trade' && ev.who !== me) ui.toast(`${nm(ev.who)} trocou cartas por ${ev.value} exércitos`);
+      else if (ev.type === 'turn' && kind === 'online' && ev.who === me) ui.toast('Sua vez', 'event');
+    }
+  }
+
+  function enterGame() {
+    screen = 'game';
+    ui.closeSheet();
+    game = ui.createGameScreen(root, {
+      onCards: openCards,
+      onMission: openMission,
+      onLog: openLog,
+      onMenu: openMenu,
+      onPlaceBulk: placeBulk,
+      onDice: (n) => { dice = n; },
+      onAttack: (n) => doAttack(n, false),
+      onBlitz: (n) => doAttack(n, true),
+      onEndAttack: () => { clearSel(); send({ type: 'endAttack' }); },
+      onOccupy: (n) => send({ type: 'occupy', n }),
+      onMove: (n) => {
+        if (!sel.from || !sel.to) return;
+        const a = { type: 'move', from: sel.from, to: sel.to, n };
+        clearSel();
+        send(a);
+      },
+      onEndTurn: () => { clearSel(); send({ type: 'endTurn' }); },
+      onClear: () => { clearSel(); if (shown) renderGame(shown); },
+    });
+    game.setStatus(kind === 'online' ? status : null);
+    destroyMap();
+    try {
+      map = createMap(game.mapEl, { geo, data: DATA });
+      map.onTap(onTap);
+    } catch (e) {
+      console.error('[main] mapa', e);
+      ui.toast('O mapa não carregou. Recarregue a página.', 'error', 5000);
+    }
+  }
+
+  function destroyMap() {
+    if (map && typeof map.destroy === 'function') safe(() => map.destroy());
+    map = null;
+  }
+
+  function clearSel() {
+    sel.from = null;
+    sel.to = null;
+  }
+
+  function syncSelection(st) {
+    const tk = `${st.turn.idx}:${st.turn.round}`;
+    if (tk !== turnKey) {
+      turnKey = tk;
+      sel = { from: null, to: null, last: null };
+      lastRoll = null;
+      tradeBonus = 0;
+      dice = 3;
+    }
+    const pk = `${tk}:${st.turn.phase}`;
+    if (pk !== phaseKey) {
+      phaseKey = pk;
+      if (st.turn.phase !== 'attack') clearSel();
+      if (st.turn.phase !== 'attack' && st.turn.phase !== 'occupy') lastRoll = null;
+    }
+    const me = viewerId(st);
+    const ph = st.turn.phase;
+    if (sel.from && (st.owner[sel.from] !== me || (st.armies[sel.from] ?? 0) < 2)) clearSel();
+    if (sel.to) {
+      if (ph === 'attack' && st.owner[sel.to] === me) sel.to = null;
+      if (ph === 'move' && st.owner[sel.to] !== me) sel.to = null;
+    }
+    if (sel.last && st.owner[sel.last] !== me) sel.last = null;
+  }
+
+  function mapTargets(st) {
+    const ph = st.turn.phase;
+    if (!canAct(st) || !sel.from) return [];
+    if (sel.to) return [sel.to];
+    if (ph === 'attack') return safe(() => engine.attackTargets(st, sel.from), []);
+    if (ph === 'move') return safe(() => engine.moveTargets(st, sel.from), []);
+    return [];
+  }
+
+  function renderGame(st) {
+    if (!game) return;
+    syncSelection(st);
+    const cur = curPlayer(st);
+    const me = viewerId(st);
+    const mine = canAct(st);
+
+    // passagem de aparelho (modo local com mais de uma pessoa)
+    const needHandoff = kind === 'local' && humans(st).length > 1 && !cur.isBot && cur.alive !== false && confirmedFor !== cur.id && !isOver(st);
+    if (needHandoff) {
+      if (!game.handoffVisible || game.handoffFor !== cur.id) {
+        ui.closeSheet();
+        game.handoffFor = cur.id;
+        game.showHandoff({
+          name: cur.name,
+          color: playerColor(st, cur.id),
+          sub: st.turn.phase === 'setup' ? 'Distribuição inicial dos exércitos. Os outros não devem olhar a tela.' : `Rodada ${st.turn.round}. Os outros não devem olhar a tela.`,
+          onConfirm: () => {
+            confirmedFor = cur.id;
+            game.handoffFor = null;
+            game.hideHandoff();
+            if (shown) renderGame(shown);
+          },
+        });
+      }
+    } else if (game.handoffVisible) {
+      game.handoffFor = null;
+      game.hideHandoff();
+    }
+
+    const turnName = kind === 'online' && cur.id === me ? 'Sua vez' : cur.name;
+    const meta = st.turn.phase === 'setup' ? PHASE_LABEL.setup : `${PHASE_LABEL[st.turn.phase] || ''} · Rodada ${st.turn.round}`;
+    game.setTop({ name: turnName, color: playerColor(st, cur.id), meta });
+
+    const hand = me ? handOf(st, me) : [];
+    const meP = me ? playerById(st, me) : null;
+    game.setButtons({
+      cards: hand.length,
+      showCards: !!me,
+      showMission: !!(meP && meP.mission && st.mode !== 'dominacao'),
+    });
+
+    if (map) {
+      const selected = mine ? (sel.from || (['setup', 'reinforce'].includes(st.turn.phase) ? sel.last : null)) : null;
+      safe(() => map.render(st, { selected, targets: mapTargets(st), myId: me }));
+    }
+
+    game.setPanel(panelModel(st));
+
+    // folha de cartas aberta: atualiza se a mão ou a possibilidade de trocar mudou
+    if (ui.sheetIsOpen('sheet-cards') && cardsSig(st) !== openCardsSig) openCards();
+
+    // troca obrigatória: abre as cartas uma vez por turno
+    if (mine && st.turn.phase === 'reinforce' && hand.length >= 5 && autoCardsKey !== turnKey && !needHandoff) {
+      autoCardsKey = turnKey;
+      setTimeout(() => { if (shown === st && !ui.sheetIsOpen()) openCards(); }, 250);
+    }
+  }
+
+  function rollModel(st, withTitle) {
+    if (!lastRoll) return null;
+    const r = { a: lastRoll.a, d: lastRoll.d, lossA: lastRoll.lossA, lossD: lastRoll.lossD };
+    if (withTitle && lastRoll.from) r.title = `${terrName(lastRoll.from)} contra ${terrName(lastRoll.to)}.`;
+    return r;
+  }
+
+  function panelModel(st) {
+    const cur = curPlayer(st);
+    const ph = st.turn.phase;
+    const me = viewerId(st);
+    if (!canAct(st)) {
+      return {
+        kind: 'wait',
+        name: cur.name,
+        color: playerColor(st, cur.id),
+        isBot: !!cur.isBot,
+        thinking: !!cur.isBot,
+        sub: ph === 'setup' ? PHASE_LABEL.setup : `${PHASE_LABEL[ph] || ''} · Rodada ${st.turn.round}`,
+        roll: rollModel(st, true),
+        compact: true,
+      };
+    }
+
+    if (ph === 'setup' || ph === 'reinforce') {
+      const hand = handOf(st, me);
+      const mustTrade = ph === 'reinforce' && hand.length >= 5;
+      let detail = null;
+      if (ph === 'reinforce') {
+        const r = safe(() => engine.reinforcementsFor(st, me), null);
+        if (r) {
+          detail = [{ n: r.base, label: 'pelos territórios' }];
+          for (const g of r.regions || []) detail.push({ n: g.bonus, label: REGION_BY_ID[g.id]?.name || g.id });
+          if (tradeBonus) detail.push({ n: tradeBonus, label: 'da troca de cartas' });
+        }
+      } else {
+        detail = null;
+      }
+      return {
+        kind: 'place',
+        toPlace: st.turn.toPlace,
+        detail,
+        mustTrade,
+        cardsCount: hand.length,
+        showCards: ph === 'reinforce',
+        last: sel.last && st.owner[sel.last] === me ? terrView(st, sel.last) : null,
+      };
+    }
+
+    if (ph === 'attack') {
+      const m = { kind: 'attack', from: null, to: null, roll: rollModel(st, false) };
+      if (sel.from) {
+        m.from = terrView(st, sel.from);
+        const targets = safe(() => engine.attackTargets(st, sel.from), []);
+        m.targetsCount = targets.length;
+        if (sel.to) {
+          m.to = terrView(st, sel.to);
+          m.maxDice = Math.max(1, Math.min(3, m.from.armies - 1));
+          m.dice = Math.min(dice, m.maxDice);
+        }
+      } else {
+        m.noSources = !TERRITORIES.some((t) => st.owner[t.id] === me && (st.armies[t.id] ?? 0) >= 2
+          && safe(() => engine.attackTargets(st, t.id), []).length > 0);
+      }
+      return m;
+    }
+
+    if (ph === 'occupy') {
+      const p = st.turn.pending || {};
+      return {
+        kind: 'occupy',
+        from: terrView(st, p.from),
+        to: terrView(st, p.to),
+        min: Math.min(p.min ?? 1, p.max ?? 1),
+        max: p.max ?? 1,
+      };
+    }
+
+    if (ph === 'move') {
+      const m = { kind: 'move', from: null, to: null, firstRound: st.turn.round === 1 };
+      if (sel.from) {
+        m.from = terrView(st, sel.from);
+        m.targetsCount = safe(() => engine.moveTargets(st, sel.from), []).length;
+        if (sel.to) {
+          m.to = terrView(st, sel.to);
+          m.max = Math.max(1, m.from.armies - 1);
+        }
+      }
+      return m;
+    }
+    return { kind: 'wait', name: cur.name, color: playerColor(st, cur.id), sub: '', compact: true };
+  }
+
+  /* ---------------- jogo: toques e ações ---------------- */
+
+  function onTap(terr) {
+    const st = shown;
+    if (!st || !game || game.handoffVisible) return;
+    if (!canAct(st)) {
+      const owner = playerById(st, st.owner[terr]);
+      ui.toast(`${terrName(terr)} · ${st.armies[terr] ?? 0} exércitos${owner ? ` · ${owner.name}` : ''}`, 'info', 1600);
+      return;
+    }
+    const me = viewerId(st);
+    const ph = st.turn.phase;
+    const mine = st.owner[terr] === me;
+    const armies = st.armies[terr] ?? 0;
+
+    if (ph === 'setup' || ph === 'reinforce') {
+      if (!mine) { ui.toast('Toque num território seu.', 'info', 1600); return; }
+      if (ph === 'reinforce' && handOf(st, me).length >= 5) { openCards(); return; }
+      if ((st.turn.toPlace ?? 0) < 1) return;
+      sel.last = terr;
+      send({ type: 'place', terr, n: 1 });
+      renderGame(st);
+      return;
+    }
+
+    if (ph === 'attack') {
+      if (mine) {
+        if (sel.from === terr) clearSel();
+        else if (armies >= 2) { sel.from = terr; sel.to = null; }
+        else ui.toast('Para atacar, a origem precisa de 2 ou mais exércitos.', 'info', 1800);
+      } else if (sel.from) {
+        const targets = safe(() => engine.attackTargets(st, sel.from), []);
+        if (targets.includes(terr)) sel.to = terr;
+        else ui.toast(`${terrName(terr)} não faz fronteira com ${terrName(sel.from)}.`, 'info', 1800);
+      } else {
+        ui.toast('Primeiro toque num território seu.', 'info', 1600);
+      }
+      renderGame(st);
+      return;
+    }
+
+    if (ph === 'move') {
+      if (sel.from && terr !== sel.from && safe(() => engine.moveTargets(st, sel.from), []).includes(terr)) {
+        sel.to = terr;
+      } else if (mine && sel.from === terr) {
+        clearSel();
+      } else if (mine && armies >= 2) {
+        sel.from = terr;
+        sel.to = null;
+      } else if (mine) {
+        ui.toast('Para mover, a origem precisa de 2 ou mais exércitos.', 'info', 1800);
+      } else {
+        ui.toast('Só dá para mover entre territórios seus.', 'info', 1600);
+      }
+      renderGame(st);
+    }
+  }
+
+  function placeBulk(which) {
+    const st = shown;
+    if (!st || !canAct(st) || !sel.last) return;
+    const left = st.turn.toPlace ?? 0;
+    const n = which === 'all' ? left : Math.min(5, left);
+    if (n > 0) send({ type: 'place', terr: sel.last, n });
+  }
+
+  function doAttack(n, blitz) {
+    if (!sel.from || !sel.to) return;
+    dice = n;
+    send({ type: 'attack', from: sel.from, to: sel.to, dice: n, blitz: !!blitz });
+  }
+
+  /* ---------------- folhas: cartas, objetivo, histórico, menu ---------------- */
+
+  function openSheet(spec) {
+    return ui.openSheet(spec);
+  }
+
+  let openCardsSig = null;
+  function cardsSig(st) {
+    const me = viewerId(st);
+    return JSON.stringify([me, me ? handOf(st, me) : [], canAct(st) && st.turn.phase, safe(() => engine.tradeValue(st), 0)]);
+  }
+
+  function openCards() {
+    const st = shown;
+    if (!st) return;
+    const me = viewerId(st);
+    if (!me) return;
+    openCardsSig = cardsSig(st);
+    const cards = handOf(st, me);
+    const mine = canAct(st);
+    const canTrade = mine && st.turn.phase === 'reinforce';
+    openSheet(ui.cardsSheet({
+      cards,
+      value: safe(() => engine.tradeValue(st), 4),
+      canTrade,
+      mustTrade: canTrade && cards.length >= 5,
+      reason: mine ? 'Trocas só na fase de reforço, antes de colocar exércitos.' : 'Trocas só no seu turno, na fase de reforço.',
+      onTrade: (idx) => {
+        ui.closeSheet();
+        send({ type: 'trade', cards: idx });
+      },
+    }));
+  }
+
+  function openMission() {
+    const st = shown;
+    const me = st && viewerId(st);
+    const p = me && playerById(st, me);
+    if (!p || !p.mission) return;
+    openSheet(ui.missionSheet({ text: p.mission.text, mode: st.mode }));
+  }
+
+  function openLog() {
+    const st = shown;
+    if (!st) return;
+    const byName = st.players.map((p, i) => ({ name: p.name, color: colorHex(p.color, i) })).sort((a, b) => b.name.length - a.name.length);
+    const entries = [...(st.log || [])].reverse().map((e) => {
+      const msg = typeof e === 'string' ? e : e.msg;
+      const who = byName.find((p) => p.name && msg && msg.startsWith(p.name));
+      return { msg, color: who ? who.color : null };
+    });
+    openSheet(ui.logSheet({ entries }));
+  }
+
+  function openMenu() {
+    const st = shown;
+    if (!st) return;
+    const items = [];
+    if (kind === 'online') {
+      items.push({ icon: 'link', label: `Sala ${session.code}`, desc: 'Copiar o link de convite', id: 'menu-copy', onClick: async () => { ui.closeSheet(); ui.toast((await copyText(inviteLink(session.code))) ? 'Link copiado' : 'Não deu para copiar.'); } });
+      const cur = curPlayer(st);
+      const lp = (session.lobby?.players || []).find((p) => p.id === cur.id);
+      if (session.isHost && typeof session.skipOffline === 'function' && cur.id !== session.me && !cur.isBot) {
+        const offline = lp && lp.online === false;
+        items.push({
+          icon: 'skip', label: `Passar a vez de ${cur.name}`, id: 'menu-skip',
+          desc: offline ? 'Disponível quando o jogador está fora há mais de 1 minuto' : `${cur.name} está conectado`,
+          onClick: () => { ui.closeSheet(); act(() => session.skipOffline()); },
+        });
+      }
+    }
+    if (map && typeof map.resetView === 'function') {
+      items.push({ icon: 'signal', label: 'Ver o mapa inteiro', id: 'menu-reset', onClick: () => { ui.closeSheet(); safe(() => map.resetView()); } });
+    }
+    items.push({
+      icon: 'exit', label: 'Sair da partida', danger: true, id: 'menu-leave',
+      desc: kind === 'online' && session.isHost ? 'A sala será fechada para todos' : kind === 'local' ? 'A partida neste aparelho será encerrada' : 'Você pode voltar com o mesmo código',
+      onClick: () => openSheet(ui.confirmSheet({
+        title: 'Sair da partida?',
+        text: kind === 'online' && session.isHost ? 'Você é o anfitrião: ao sair, a partida acaba para todos.' : kind === 'local' ? 'O progresso desta partida será perdido.' : 'A partida continua sem você. Dá para voltar pela tela inicial.',
+        confirm: 'Sair', danger: true, onConfirm: leave,
+      })),
+    });
+    openSheet(ui.menuSheet({ items }));
+  }
+
+  /* ---------------- fim de jogo ---------------- */
+
+  function showOver(st) {
+    screen = 'over';
+    destroyMap();
+    game = null;
+    ui.closeSheet();
+    ui.clearToasts();
+    const winner = playerById(st, st.winner) || curPlayer(st);
+    const wi = st.players.indexOf(winner);
+    const me = kind === 'online' ? session?.me : (humans(st).length === 1 ? humans(st)[0].id : null);
+    const alive = st.players.filter((p) => p.alive !== false);
+    let missionText = winner.mission?.text;
+    if (!missionText) {
+      if (st.mode === 'dominacao') missionText = 'Conquistou todos os 29 territórios das Américas.';
+      else if (alive.length === 1) missionText = 'Eliminou todos os adversários.';
+      else missionText = 'Cumpriu o objetivo secreto.';
+    } else if (st.mode === 'dominacao') {
+      missionText = 'Conquistou todos os 29 territórios das Américas.';
+    }
+    const counts = {};
+    for (const t of TERRITORIES) counts[st.owner[t.id]] = (counts[st.owner[t.id]] || 0) + 1;
+    const standings = st.players
+      .map((p, i) => ({ name: p.name, color: colorHex(p.color, i), count: counts[p.id] || 0, alive: p.alive !== false && (counts[p.id] || 0) > 0 }))
+      .sort((a, b) => b.count - a.count);
+
+    let onAgain = null;
+    let againNote = null;
+    if (kind === 'local') onAgain = () => startLocal(localCfg);
+    else if (session?.isHost) onAgain = () => act(() => session.start());
+    else againNote = 'O anfitrião pode começar outra partida nesta sala. Fique nesta tela para entrar nela.';
+
+    ui.renderOver(root, {
+      winner: { name: winner.name, color: colorHex(winner.color, wi) },
+      isMe: !!me && winner.id === me,
+      missionText,
+      mode: st.mode,
+      round: st.turn.round,
+      standings,
+      onAgain,
+      againLabel: kind === 'online' ? 'Nova partida nesta sala' : 'Jogar de novo',
+      againNote,
+      onHome: leave,
+    });
+  }
+
+  start();
+
+  // pequena API para testes e depuração
+  return {
+    get screen() { return screen; },
+    get state() { return shown; },
+    get session() { return session; },
+    get selection() { return { ...sel }; },
+  };
+}
+
+/* ---------------- inicialização normal ---------------- */
+
+if (typeof window !== 'undefined' && !window.__CONQUISTA_PREVIEW__) {
+  (async () => {
+    const root = document.getElementById('app');
+    try {
+      const [engine, net, mapMod, geo] = await Promise.all([
+        import('./engine.js'),
+        import('./net.js'),
+        import('./map.js'),
+        import('./map-geo.js'),
+      ]);
+      window.__conquista = boot({ engine, net, createMap: mapMod.createMap, geo, root });
+    } catch (e) {
+      console.error('[main] falha ao carregar módulos', e);
+      ui.renderMessage(root, {
+        title: 'Não foi possível abrir o jogo',
+        text: 'Recarregue a página. Se continuar, verifique a sua conexão.',
+        action: 'Recarregar',
+        onAction: () => location.reload(),
+      });
+    }
+  })();
+}
